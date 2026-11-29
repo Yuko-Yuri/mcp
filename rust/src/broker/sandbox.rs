@@ -2,14 +2,15 @@
 //!
 //! What the child gets, and nothing more:
 //! - on Linux, its own user, network and mount namespaces
-//!   (`unshare --user --map-current-user --net --mount`). Inside: no network at all; its
-//!   package read-only at `/run/hanzo/pkg`; its own data directory at `/run/hanzo/data`, which
-//!   is its `HOME`, `TMPDIR` and working directory; and empty filesystems laid over the
-//!   person's home, the broker's root (consent, trust, other tools, the audit trail), `/tmp`,
-//!   `/var/tmp`, `/dev/shm`, `/home`, `/root`, `/mnt`, `/media`, `/srv`, `/opt` and the rest of
-//!   `/run` (session bus, keyring, sockets). Then a second, unmapped user namespace, so the
-//!   kernel locks that layout: the tool cannot unmount a cover or remount its package
-//!   read-write;
+//!   (`unshare --user --map-current-user --net --mount`), and a root built for it: the whole
+//!   filesystem read-only (a recursive read-only bind of `/`, so this holds even when the
+//!   broker runs as root); empty filesystems over the person's home, the broker's root
+//!   (consent, trust, other tools, the audit trail), `/home`, `/root`, `/tmp`, `/var/tmp`,
+//!   `/dev/shm`, `/mnt`, `/media`, `/srv`, `/opt`, `/sys` and `/run` (session bus, keyring,
+//!   sockets); its package read-only at `/run/hanzo/pkg`; and its own data directory at
+//!   `/run/hanzo/data`, the one writable place, which is its `HOME`, `TMPDIR` and working
+//!   directory. It runs chrooted there in a second, unmapped user namespace, so the kernel
+//!   locks that layout and the tool keeps no capabilities: it cannot unmount, remount or leave;
 //! - on macOS, `sandbox-exec` with network denied, reads and writes of the broker's root and
 //!   the home denied, and its package and data directory allowed back (built, not yet run on a
 //!   Mac);
@@ -52,26 +53,33 @@ fn fail(code: &'static str, reason: impl Into<String>) -> Failure {
     Failure { code, reason: reason.into() }
 }
 
-/// Lays the mounts out inside the new namespaces, then runs the tool in a further user and
-/// mount namespace with no id mapping. That last step is what makes the layout hold: mounts a
-/// less privileged namespace inherits are locked by the kernel, so the tool (which is root only
-/// in the namespace that made them) cannot unmount a cover or remount its package read-write.
-/// Paths arrive as arguments, never in the script text: `$1` the package, `$2` the data
-/// directory, then the directories to hide up to `--`, then the tool's argv.
+/// Builds the tool's root inside the new namespaces, then runs the tool chrooted into it, in a
+/// further user and mount namespace with no id mapping.
+///
+/// The root is a recursive **read-only** bind of `/`, so nothing on the machine is writable,
+/// whoever the broker runs as (root included). Over it go empty filesystems for the private
+/// places (`$@` up to `--`), then a fresh `/run` holding the package (read-only) and the
+/// listing's data directory, the one writable place. The last namespace is what makes it hold:
+/// mounts a less privileged namespace inherits are locked by the kernel, and with no mapping the
+/// tool keeps no capabilities across `exec`, so it can neither unmount a cover, remount anything
+/// read-write, nor break out of the chroot. Paths arrive as arguments, never in the script text.
 const STAGE: &str = r#"set -eu
 pkg=$1; data=$2; shift 2
 mount -t tmpfs -o mode=0755 tmpfs /run
-mkdir -p /run/hanzo/pkg /run/hanzo/data
-mount --bind "$pkg" /run/hanzo/pkg
-mount -o remount,bind,ro /run/hanzo/pkg
-mount --bind "$data" /run/hanzo/data
+new=/run/.root
+mkdir -p "$new"
+mount --rbind -o ro=recursive / "$new"
 while [ "$1" != "--" ]; do
-  if [ -d "$1" ]; then mount -t tmpfs -o mode=0755 tmpfs "$1"; fi
+  if [ -d "$new$1" ]; then mount -t tmpfs -o mode=0755 tmpfs "$new$1"; fi
   shift
 done
 shift
-cd /run/hanzo/data
-exec unshare --user --mount -- "$@"
+mount -t tmpfs -o mode=0755 tmpfs "$new/run"
+mkdir -p "$new/run/hanzo/pkg" "$new/run/hanzo/data"
+mount --bind "$pkg" "$new/run/hanzo/pkg"
+mount -o remount,bind,ro "$new/run/hanzo/pkg"
+mount --bind "$data" "$new/run/hanzo/data"
+exec unshare --user --mount --root="$new" --wd=/run/hanzo/data -- "$@"
 "#;
 
 /// Inside the sandbox, where the package and the data directory are.

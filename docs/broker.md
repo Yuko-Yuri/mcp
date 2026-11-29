@@ -122,19 +122,30 @@ receipt and writing `audit.head` makes the next check report the head as out of 
 
 ## The sandbox
 
-Linux: `unshare --user --map-current-user --net --mount`, which lays out the mounts, then a
-second, unmapped user and mount namespace, in which the tool runs. Inside, there is no network.
-The package is read-only at `/run/hanzo/pkg`, and the listing's own data directory is at
-`/run/hanzo/data` (its `HOME`, `TMPDIR` and working directory). Empty filesystems cover the
-person's home, the broker's root (consent, trust, other tools, the audit trail), `/home`,
-`/root`, `/tmp`, `/var/tmp`, `/dev/shm`, `/mnt`, `/media`, `/srv`, `/opt` and the rest of
-`/run` (session bus, keyring, sockets). Because the tool runs in a less privileged namespace
-than the one that made those mounts, the kernel locks them: it cannot unmount a cover or
-remount its package read-write (tested: `umount`, `mount -o remount,rw` both refused).
-`/proc/self/mountinfo` still names the real paths behind the mounts, which are hidden. The environment
-is built from nothing: a system `PATH` plus the required program's directory, `HOME`,
-`TMPDIR`, `LANG`, `PYTHONDONTWRITEBYTECODE`, the manifest's non-secret `env`, and the
-declared secrets.
+Linux: `unshare --user --map-current-user --net --mount` builds a root for the tool, then a
+second, unmapped user and mount namespace runs it chrooted there. The root is:
+
+- the whole filesystem **read-only** (a recursive read-only bind of `/`), so nothing on the
+  machine is writable, whoever the broker runs as, root included;
+- empty filesystems over the person's home, the broker's root (consent, trust, other tools,
+  the audit trail), `/home`, `/root`, `/tmp`, `/var/tmp`, `/dev/shm`, `/mnt`, `/media`, `/srv`,
+  `/opt`, `/sys` and `/run` (session bus, keyring, sockets);
+- the package, read-only, at `/run/hanzo/pkg`;
+- the listing's own data directory at `/run/hanzo/data`, the one writable place, which is its
+  `HOME`, `TMPDIR` and working directory.
+
+There is no network. Because the tool runs in a less privileged namespace than the one that
+built this, the kernel locks the mounts, and with no id mapping it keeps no capabilities across
+`exec`. So it cannot unmount a cover, remount anything read-write, or leave the chroot. Tested
+from inside the tool: `umount`, `mount -o remount,rw`, and writes to `/etc`, `/usr`, `/var`,
+the workspace, the broker's state and its own package are all refused. Other processes'
+`/proc/<pid>/environ` is refused (87 of 87 here). `/proc/self/mountinfo` still names the real
+paths behind the mounts, which are hidden.
+
+The environment is built from nothing: a system `PATH` plus the required program's directory,
+`HOME`, `TMPDIR`, `LANG`, `PYTHONDONTWRITEBYTECODE`, the manifest's non-secret `env`, and the
+declared secrets. Requires util-linux 2.39 or newer, kernel 5.12 or newer (recursive read-only
+bind) and unprivileged user namespaces. A machine without them refuses local tools.
 
 macOS: `sandbox-exec` with network denied, the home and the broker's root denied, and the
 package and data directory allowed back. **This is built but has not been run on a Mac.**
@@ -204,9 +215,8 @@ offline install needs three more things. Proposed, not yet accepted:
   disabled. Holding a process to one host is HIP-0143's egress boundary. `spend` and
   `connector:<provider>` are disabled for local plugins likewise: nothing from the market
   receives the installer's balance or connection.
-- **System directories stay readable** to a sandboxed tool (`/usr`, `/etc`, `/var`); a
-  program needs them. A tool runs as an unmapped user, so it can write only where everyone can.
-  The microVM is what removes the rest.
+- **System directories stay readable** to a sandboxed tool (`/usr`, `/etc`, `/var`), but not
+  writable; a program needs to read them. The microVM is what removes the rest.
 - **Scrubbing** replaces granted secret values (4 characters or more) and credential shapes in
   string values. It does not rewrite object keys or encoded forms (base64 of a secret).
 - **Two connection paths exist.** The existing `connectors` tool reads KMS-sealed tokens and

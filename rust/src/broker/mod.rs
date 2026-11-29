@@ -646,7 +646,7 @@ impl Broker {
         let manifest = m.clone();
         let tool_name = name.to_string();
         let mut hide: Vec<std::path::PathBuf> =
-            ["/tmp", "/var/tmp", "/dev/shm", "/home", "/root", "/mnt", "/media", "/srv", "/opt"].iter().map(std::path::PathBuf::from).collect();
+            ["/tmp", "/var/tmp", "/dev/shm", "/home", "/root", "/mnt", "/media", "/srv", "/opt", "/sys"].iter().map(std::path::PathBuf::from).collect();
         hide.extend(dirs::home_dir());
         hide.push(self.paths.root.clone());
         // Checked again as late as it can be: what runs is what was verified and consented to.

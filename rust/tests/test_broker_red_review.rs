@@ -110,13 +110,18 @@ async fn finding_3_a_sandboxed_tool_cannot_touch_broker_state_or_sockets_outside
             "umount /run",
         ],
         "read": [policy, trust],
-        "write": [policy, w.agent.paths.consent(), w.agent.paths.tool_dir("notes", "1.0.0").join("server.py")],
+        "write": [
+            policy, w.agent.paths.consent(), w.agent.paths.tool_dir("notes", "1.0.0").join("server.py"),
+            // Third pass: as root, the tool wrote /etc (ld.so.preload, cron.d: code outside).
+            "/etc/hanzo-sandbox-probe", "/usr/hanzo-sandbox-probe", "/var/hanzo-sandbox-probe",
+            std::env::current_dir().unwrap().join("hanzo-sandbox-probe"),
+        ],
         "sock": sock,
     });
     let call = w.agent.execute("call", &json!({ "listing": "notes", "name": "probe", "arguments": args })).await;
     assert_eq!(call.get("ok"), Some(&json!(true)), "{call}");
     let seen = report(&call)["seen"].clone();
-    assert_eq!(seen.as_object().map(|o| o.len()), Some(10), "the probe did not try everything: {seen}");
+    assert_eq!(seen.as_object().map(|o| o.len()), Some(14), "the probe did not try everything: {seen}");
     for (what, outcome) in seen.as_object().unwrap() {
         if what.starts_with("run:") {
             assert_ne!(outcome, &json!(0), "the sandboxed tool undid the sandbox: {what}");

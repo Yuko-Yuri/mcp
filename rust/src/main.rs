@@ -112,6 +112,15 @@ enum Cmd {
         args: Vec<String>,
     },
 
+    /// The person's side of the local tool broker: install a signed tool package, approve or
+    /// deny what an agent asked for, trust a publisher's key, choose local / hybrid / sovereign / cloud.
+    /// Hanzo Desktop runs these for its buttons. An agent may not: the exec classifier refuses
+    /// every one that consents, and the broker's files are closed to the fs tool.
+    Broker {
+        #[clap(subcommand)]
+        cmd: BrokerCmd,
+    },
+
     /// Connect this machine to Hanzo Cloud (`wss://api.hanzo.ai/v1/node/connect`) so mobile,
     /// Hanzo Cloud Agents, and third-party MCP clients (e.g. Muse, Claude, Codex) can invoke
     /// local computer, browser, and MCP tools under your IAM-validated org.
@@ -132,6 +141,62 @@ enum Cmd {
         #[clap(long)]
         once: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum BrokerCmd {
+    /// Verify and install the signed tool package in DIR.
+    Install { dir: PathBuf },
+    /// List the requests waiting for a decision, from every agent.
+    Requests,
+    /// Grant what a request asked for.
+    Approve {
+        request: String,
+        /// The grant lapses after this many seconds (default: the request's, else until revoked).
+        #[clap(long)]
+        ttl_secs: Option<u64>,
+    },
+    /// Refuse a request.
+    Deny { request: String },
+    /// Trust packages signed with this ed25519 public key (base64).
+    Trust {
+        id: String,
+        key: String,
+        #[clap(long)]
+        name: Option<String>,
+    },
+    /// Where data may go (HIP-1471): local (nothing leaves this machine), hybrid, sovereign or cloud.
+    Mode { mode: String },
+    /// Mode, installed tools, sandbox support and whether the audit chain is intact.
+    Status,
+    /// The audit receipts, newest first, after checking the chain.
+    Audit {
+        #[clap(long, default_value = "20")]
+        limit: u64,
+    },
+}
+
+async fn broker(cmd: BrokerCmd) -> Result<()> {
+    use hanzo_mcp::broker::{state::Mode, Broker};
+    let b = Broker::from_env();
+    let out = match cmd {
+        BrokerCmd::Install { dir } => b.install(&dir),
+        BrokerCmd::Requests => b.pending(),
+        BrokerCmd::Approve { request, ttl_secs } => b.approve(&request, ttl_secs),
+        BrokerCmd::Deny { request } => b.deny(&request),
+        BrokerCmd::Trust { id, key, name } => b.add_trust(&id, &key, name.as_deref()),
+        BrokerCmd::Mode { mode } => match Mode::parse(&mode) {
+            Some(m) => b.set_mode(m),
+            None => anyhow::bail!("mode is local, hybrid, sovereign or cloud"),
+        },
+        BrokerCmd::Status => b.execute("status", &serde_json::json!({})).await,
+        BrokerCmd::Audit { limit } => b.execute("audit", &serde_json::json!({ "limit": limit })).await,
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    if out.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -167,6 +232,10 @@ async fn main() -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&res)?);
         return Ok(());
     }
+    if let Some(Cmd::Broker { cmd }) = args.command {
+        return broker(cmd).await;
+    }
+
     if let Some(Cmd::Pair { reset }) = args.command {
         let p = if reset { zapd::pair::reset()? } else { zapd::pair::load()? };
         println!("{}", p.code());

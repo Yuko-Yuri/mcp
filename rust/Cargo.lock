@@ -1293,6 +1293,7 @@ dependencies = [
  "rayon",
  "regex",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

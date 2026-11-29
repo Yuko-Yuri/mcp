@@ -138,6 +138,22 @@ contract this relies on, in both CLIs that answer to `hanzo`: `auth token
 [--as ...]`, `auth list -o json` (`[{key, owner, subject, expiry, active}]`),
 `auth switch <identity>`.
 
+## `broker` — local signed tools and consented connections (Rust)
+
+`hanzo resource=broker` (`rust/src/broker/`, hanzoai/mcp#72; full write-up `docs/broker.md`).
+One-click install of a signed local MCP server, run with no network and no inherited
+environment, called only with a person's grant, and connections to outside accounts held by
+Hanzo Cloud's `provider` broker so no token reaches this machine. Every decision is a receipt on
+a hash-chained `~/.hanzo/broker/audit.jsonl`.
+
+It implements, never restates: HIP-1335's listing manifest (plus a proposed amendment:
+`artifact.files`, an `mcp` block, a detached ed25519 signature) and its one permission
+vocabulary; HIP-1471's modes (`local` default, `hybrid`, `sovereign`, `cloud`) and secret
+declarations; HIP-0136 secret paths. Consent (`approve`, `deny`, `trust`, `mode`) is the
+person's `hanzo-mcp broker` command only: the classifier denies it to `exec`, and the fs tool
+refuses writes under `~/.hanzo/broker` and `~/.hanzo/trust`. The agent is `HANZO_AGENT_ID` of
+the process, never an argument. Not in TypeScript. Tests: `rust/tests/test_broker.rs`.
+
 ## Native search, the exec verdict, and a lean surface (Rust)
 
 Dev, Claude Code and Codex reach one implementation of each, in `rust/`: Dev links it as a library (a call, no MCP

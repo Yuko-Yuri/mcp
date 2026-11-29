@@ -132,13 +132,15 @@ second, unmapped user and mount namespace runs it chrooted there. The root is:
   `/opt`, `/sys` and `/run` (session bus, keyring, sockets);
 - the package, read-only, at `/run/hanzo/pkg`;
 - the listing's own data directory at `/run/hanzo/data`, the one writable place, which is its
-  `HOME`, `TMPDIR` and working directory.
+  `HOME`, `TMPDIR` and working directory;
+- a `/dev` of its own, read-only, holding only `null`, `zero`, `full`, `random`, `urandom`,
+  `tty` and a private `devpts`: no host terminal, console, kernel log or other device.
 
 There is no network. Because the tool runs in a less privileged namespace than the one that
 built this, the kernel locks the mounts, and with no id mapping it keeps no capabilities across
 `exec`. So it cannot unmount a cover, remount anything read-write, or leave the chroot. Tested
 from inside the tool: `umount`, `mount -o remount,rw`, and writes to `/etc`, `/usr`, `/var`,
-the workspace, the broker's state and its own package are all refused. Other processes'
+the workspace, `/dev`, the broker's state and its own package are all refused. Other processes'
 `/proc/<pid>/environ` is refused (87 of 87 here). `/proc/self/mountinfo` still names the real
 paths behind the mounts, which are hidden.
 

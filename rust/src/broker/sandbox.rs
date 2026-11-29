@@ -57,7 +57,10 @@ fn fail(code: &'static str, reason: impl Into<String>) -> Failure {
 /// further user and mount namespace with no id mapping.
 ///
 /// The root is a recursive **read-only** bind of `/`, so nothing on the machine is writable,
-/// whoever the broker runs as (root included). Over it go empty filesystems for the private
+/// whoever the broker runs as (root included). `/dev` is not the host's (whose submounts the
+/// recursive bind leaves writable): it is a read-only tmpfs holding only `null`, `zero`,
+/// `full`, `random`, `urandom` and `tty`, and a private devpts, so no host terminal, console,
+/// kernel log or device is reachable. Over it go empty filesystems for the private
 /// places (`$@` up to `--`), then a fresh `/run` holding the package (read-only) and the
 /// listing's data directory, the one writable place. The last namespace is what makes it hold:
 /// mounts a less privileged namespace inherits are locked by the kernel, and with no mapping the
@@ -69,6 +72,17 @@ mount -t tmpfs -o mode=0755 tmpfs /run
 new=/run/.root
 mkdir -p "$new"
 mount --rbind -o ro=recursive / "$new"
+mount -t tmpfs -o mode=0755 tmpfs "$new/dev"
+for d in null zero full random urandom tty; do
+  touch "$new/dev/$d"
+  mount --bind "/dev/$d" "$new/dev/$d"
+done
+mkdir -p "$new/dev/pts" "$new/dev/shm"
+if mount -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts "$new/dev/pts" 2>/dev/null; then
+  ln -s pts/ptmx "$new/dev/ptmx"
+fi
+ln -s /proc/self/fd "$new/dev/fd"
+mount -o remount,ro,bind "$new/dev"
 while [ "$1" != "--" ]; do
   if [ -d "$new$1" ]; then mount -t tmpfs -o mode=0755 tmpfs "$new$1"; fi
   shift

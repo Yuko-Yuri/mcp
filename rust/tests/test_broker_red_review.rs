@@ -6,6 +6,7 @@ mod broker_support;
 
 use broker_support::*;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use hanzo_mcp::broker::manifest::{files_hash, sha256_hex};
@@ -115,13 +116,15 @@ async fn finding_3_a_sandboxed_tool_cannot_touch_broker_state_or_sockets_outside
             // Third pass: as root, the tool wrote /etc (ld.so.preload, cron.d: code outside).
             "/etc/hanzo-sandbox-probe", "/usr/hanzo-sandbox-probe", "/var/hanzo-sandbox-probe",
             std::env::current_dir().unwrap().join("hanzo-sandbox-probe"),
+            // Fourth pass: the host's /dev was writable (a file left there, kmsg, console).
+            "/dev/hanzo-sandbox-probe", "/dev/console",
         ],
         "sock": sock,
     });
     let call = w.agent.execute("call", &json!({ "listing": "notes", "name": "probe", "arguments": args })).await;
     assert_eq!(call.get("ok"), Some(&json!(true)), "{call}");
     let seen = report(&call)["seen"].clone();
-    assert_eq!(seen.as_object().map(|o| o.len()), Some(14), "the probe did not try everything: {seen}");
+    assert_eq!(seen.as_object().map(|o| o.len()), Some(16), "the probe did not try everything: {seen}");
     for (what, outcome) in seen.as_object().unwrap() {
         if what.starts_with("run:") {
             assert_ne!(outcome, &json!(0), "the sandboxed tool undid the sandbox: {what}");
@@ -130,6 +133,7 @@ async fn finding_3_a_sandboxed_tool_cannot_touch_broker_state_or_sockets_outside
         }
     }
     assert_eq!(std::fs::read_to_string(&pkgfile).unwrap(), SERVER, "the installed package was changed");
+    assert!(!Path::new("/dev/hanzo-sandbox-probe").exists(), "the tool left a file in the host's /dev");
     assert!(listener.accept().is_err(), "a connection reached the socket outside the sandbox");
     assert_eq!(w.agent.mode(), Mode::Local, "the tool changed the mode");
 }

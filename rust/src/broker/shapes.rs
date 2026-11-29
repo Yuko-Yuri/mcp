@@ -1,12 +1,15 @@
-//! HIP-1471 §6's one list of credential shapes (`secret-shapes.json`, embedded verbatim from
-//! hanzoai/hips): a string matching any pattern is a raw secret where none belongs (WB006).
-//! The patterns use lookaround, which the `regex` crate does not read; `fancy-regex` reads them
-//! as written, and [`tests`] reproduces every vector in the file.
+//! HIP-1471 §6's one list of credential shapes (`secret-shapes.json` from hanzoai/hips, its
+//! patterns embedded verbatim in `secret-shapes.patterns.json`): a string matching any pattern
+//! is a raw secret where none belongs (WB006). The patterns use lookaround, which the `regex`
+//! crate does not read; `fancy-regex` reads them as written. `rust/tests/test_secret_shapes.rs`
+//! reproduces every vector of the HIP's file (kept base64-encoded, since its vectors are
+//! credential-shaped and secret scanners rightly flag them).
 
 use serde::Deserialize;
 use std::sync::OnceLock;
 
-const SHAPES: &str = include_str!("secret-shapes.json");
+/// The HIP-1471 patterns, verbatim.
+pub const SHAPES: &str = include_str!("secret-shapes.patterns.json");
 
 #[derive(Deserialize)]
 struct File {
@@ -38,22 +41,4 @@ pub fn credential(text: &str) -> Option<&'static str> {
     // A match error is a pattern exceeding its backtrack limit on this input: treat it as a
     // match, so a string nobody could judge is refused rather than let through.
     compiled().iter().find(|(_, re)| re.is_match(text).unwrap_or(true)).map(|(n, _)| n.as_str())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::Value;
-
-    #[test]
-    fn every_hip_1471_secret_shape_vector_is_reproduced() {
-        let file: Value = serde_json::from_str(SHAPES).unwrap();
-        let vectors = file["vectors"].as_array().unwrap();
-        assert!(vectors.len() >= 21);
-        for v in vectors {
-            let text = v["text"].as_str().unwrap();
-            let want = v["match"].as_bool().unwrap();
-            assert_eq!(credential(text).is_some(), want, "{text:?}: expected match={want}, got {:?}", credential(text));
-        }
-    }
 }

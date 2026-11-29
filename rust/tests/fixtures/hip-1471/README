@@ -1,0 +1,3 @@
+Copied byte-for-byte from hanzoai/hips (branch of hanzoai/hips#45, HIP-1471, commit d08f05d):
+schemas/workspace-blueprint/v1/fixtures/digest-vectors.json and the three valid/ files it names.
+Every runtime must reproduce these digests (HIP-1471 section 3). Refresh them from hips when HIP-1471 changes.

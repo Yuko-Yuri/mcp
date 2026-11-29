@@ -873,9 +873,10 @@ impl Walker<'_> {
             None
         };
         if let Some(verb) = broker {
-            match verb {
+            let verb = verb.to_ascii_lowercase();
+            match verb.as_str() {
                 "status" | "requests" | "audit" | "help" | "" => {}
-                "approve" | "deny" | "trust" | "mode" => {
+                "approve" | "deny" | "trust" | "untrust" | "mode" | "revoke" | "uninstall" | "disconnect" => {
                     self.deny(Kind::Privilege, format!("{name} broker {verb} is a person's consent; an agent may not give it"))
                 }
                 _ => self.ask(Kind::Write, format!("{name} broker {verb} changes installed local tools")),

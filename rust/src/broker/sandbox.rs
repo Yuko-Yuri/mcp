@@ -1,19 +1,29 @@
 //! Starting an installed tool and speaking MCP to it over stdio, inside a sandbox.
 //!
 //! What the child gets, and nothing more:
-//! - an environment built from nothing: `PATH`, `HOME` and `TMPDIR` (its own data directory),
-//!   `LANG`, the manifest's non-secret `env`, and the secrets a person granted it, under the
-//!   names its manifest declared. Not one variable of this process is inherited, so the model's
-//!   login, cloud keys and every other credential in the parent stay in the parent;
-//! - its own data directory as the working directory;
-//! - no network: Linux runs it in a fresh user and network namespace
-//!   (`unshare --user --map-current-user --net`), macOS under `sandbox-exec` with network
-//!   denied. Where neither is available the call is refused, never run with a network it may
-//!   not have. A listing that asks `network:<host>` is refused at install: holding a process
-//!   to one host is the egress boundary's job (HIP-0143), not something this layer can do.
+//! - on Linux, its own user, network and mount namespaces
+//!   (`unshare --user --map-current-user --net --mount`). Inside: no network at all; its
+//!   package read-only at `/run/hanzo/pkg`; its own data directory at `/run/hanzo/data`, which
+//!   is its `HOME`, `TMPDIR` and working directory; and empty filesystems laid over the
+//!   person's home, the broker's root (consent, trust, other tools, the audit trail), `/tmp`,
+//!   `/var/tmp`, `/dev/shm` and the rest of `/run` (session bus, keyring, sockets). A tool cannot
+//!   read or write the broker's state, another listing's files, the person's dotfiles or a
+//!   socket in those places;
+//! - on macOS, `sandbox-exec` with network denied, reads and writes of the broker's root and
+//!   the home denied, and its package and data directory allowed back (built, not yet run on a
+//!   Mac);
+//! - an environment built from nothing: `PATH` (the system directories and the directory of
+//!   the program it needs), `HOME`, `TMPDIR`, `LANG`, `PYTHONDONTWRITEBYTECODE`, the manifest's
+//!   non-secret `env`, and the secrets it declared, under their names. Not one variable of
+//!   this process is inherited.
 //!
-//! Filesystem isolation beyond the working directory is not this layer's: it is the job of the
-//! Visor microVM (hanzo-inc/universe#224). Until then a tool reads what its OS user can read.
+//! Where none of this is available the call is refused, never run with less. The system
+//! directories (`/usr`, `/etc`, ...) stay readable, as a program needs them; the microVM
+//! (hanzo-inc/universe#224) is what removes those too.
+//!
+//! A listing that asks `network:<host>` installs, and its tools that need the host report
+//! themselves unavailable: holding a process to one host is the egress boundary's job
+//! (HIP-0143), not something this layer can do.
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -41,14 +51,59 @@ fn fail(code: &'static str, reason: impl Into<String>) -> Failure {
     Failure { code, reason: reason.into() }
 }
 
-/// Whether this machine can take a process off the network, checked once.
+/// Lays the mounts out inside the new namespaces, then runs the tool. Paths arrive as
+/// arguments, never in the script text: `$1` the package, `$2` the data directory, then the
+/// directories to hide up to `--`, then the tool's argv.
+const STAGE: &str = r#"set -eu
+pkg=$1; data=$2; shift 2
+mount -t tmpfs -o mode=0755 tmpfs /run
+mkdir -p /run/hanzo/pkg /run/hanzo/data
+mount --bind "$pkg" /run/hanzo/pkg
+mount -o remount,bind,ro /run/hanzo/pkg
+mount --bind "$data" /run/hanzo/data
+while [ "$1" != "--" ]; do
+  if [ -d "$1" ]; then mount -t tmpfs -o mode=0755 tmpfs "$1"; fi
+  shift
+done
+shift
+cd /run/hanzo/data
+exec "$@"
+"#;
+
+/// Inside the sandbox, where the package and the data directory are.
+pub const PKG: &str = "/run/hanzo/pkg";
+pub const DATA: &str = "/run/hanzo/data";
+
+/// The argv that runs `inner` in the Linux sandbox.
+fn linux(package: &Path, data: &Path, hide: &[PathBuf], inner: &[String]) -> Vec<String> {
+    let mut argv: Vec<String> = ["unshare", "--user", "--map-current-user", "--net", "--mount", "--", "/bin/sh", "-c", STAGE, "hanzo-sandbox"]
+        .map(String::from)
+        .to_vec();
+    argv.push(package.to_string_lossy().into_owned());
+    argv.push(data.to_string_lossy().into_owned());
+    for h in hide {
+        argv.push(h.to_string_lossy().into_owned());
+    }
+    argv.push("--".into());
+    argv.extend(inner.iter().cloned());
+    argv
+}
+
+/// Whether this machine can sandbox a tool, checked once by doing it.
 pub fn offline_support() -> Result<(), String> {
     static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
     PROBE
         .get_or_init(|| {
             if cfg!(target_os = "linux") {
-                let ok = Command::new("unshare")
-                    .args(["--user", "--map-current-user", "--net", "--", "true"])
+                let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let (pkg, data) = (dir.path().join("p"), dir.path().join("d"));
+                std::fs::create_dir_all(&pkg).and_then(|_| std::fs::create_dir_all(&data)).map_err(|e| e.to_string())?;
+                let hide = vec![std::env::temp_dir()];
+                let argv = linux(&pkg, &data, &hide, &["/bin/sh".into(), "-c".into(), "test -d /run/hanzo/pkg && ! test -e /run/hanzo/pkg/x 2>/dev/null && ! touch /run/hanzo/pkg/x 2>/dev/null".into()]);
+                let ok = Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .env_clear()
+                    .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -58,7 +113,7 @@ pub fn offline_support() -> Result<(), String> {
                 if ok {
                     Ok(())
                 } else {
-                    Err("this Linux cannot start a process without network: `unshare --user --map-current-user --net` failed (util-linux 2.34+ and unprivileged user namespaces are needed)".into())
+                    Err("this Linux cannot sandbox a tool: `unshare --user --map-current-user --net --mount` with tmpfs and read-only bind mounts failed (util-linux 2.34+ and unprivileged user namespaces are needed)".into())
                 }
             } else if cfg!(target_os = "macos") {
                 if Path::new("/usr/bin/sandbox-exec").exists() {
@@ -73,18 +128,21 @@ pub fn offline_support() -> Result<(), String> {
         .clone()
 }
 
-/// The argv that runs `program args` with no network.
-fn wrap(program: &Path, args: &[String]) -> Result<Vec<String>, Failure> {
-    let mut argv = Vec::new();
-    offline_support().map_err(|why| fail("SANDBOX_UNAVAILABLE", why))?;
-    if cfg!(target_os = "linux") {
-        argv.extend(["unshare", "--user", "--map-current-user", "--net", "--"].map(String::from));
-    } else {
-        argv.extend(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)"].map(String::from));
+fn sbpl_string(p: &Path) -> String {
+    format!("\"{}\"", p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The argv that runs `inner` in the macOS sandbox.
+fn macos(launch: &Launch<'_>, inner: &[String]) -> Vec<String> {
+    let mut profile = String::from("(version 1)(allow default)(deny network*)");
+    for h in &launch.hide {
+        profile.push_str(&format!("(deny file-read* file-write* (subpath {}))", sbpl_string(h)));
     }
-    argv.push(program.to_string_lossy().into_owned());
-    argv.extend(args.iter().cloned());
-    Ok(argv)
+    profile.push_str(&format!("(allow file-read* (subpath {}))", sbpl_string(launch.package)));
+    profile.push_str(&format!("(allow file-read* file-write* (subpath {}))", sbpl_string(launch.data)));
+    let mut argv = vec!["/usr/bin/sandbox-exec".to_string(), "-p".into(), profile];
+    argv.extend(inner.iter().cloned());
+    argv
 }
 
 /// What one sandboxed call needs.
@@ -95,27 +153,56 @@ pub struct Launch<'a> {
     /// Granted secrets, `(env name, value)`.
     pub secrets: Vec<(String, String)>,
     pub limit: Duration,
+    /// Directories the tool must not see: the person's home and the broker's root.
+    pub hide: Vec<PathBuf>,
 }
 
-fn program(launch: &Launch<'_>) -> Result<PathBuf, Failure> {
-    let cmd = &launch.manifest.mcp.command;
-    if cmd.contains('/') {
-        Ok(launch.package.join(cmd))
+/// Where the package is as the tool sees it.
+fn seen_package(launch: &Launch<'_>) -> PathBuf {
+    if cfg!(target_os = "linux") {
+        PathBuf::from(PKG)
     } else {
-        which::which(cmd).map_err(|_| fail("MISSING_DEPENDENCY", format!("required program {cmd} is not on PATH")))
+        launch.package.to_path_buf()
     }
 }
 
-/// The child's whole environment.
-pub fn environment(launch: &Launch<'_>) -> BTreeMap<String, String> {
+fn seen_data(launch: &Launch<'_>) -> PathBuf {
+    if cfg!(target_os = "linux") {
+        PathBuf::from(DATA)
+    } else {
+        launch.data.to_path_buf()
+    }
+}
+
+/// The program to run, as the tool sees it. A required program is found on PATH out here, and
+/// refused if the sandbox would hide it.
+fn program(launch: &Launch<'_>) -> Result<PathBuf, Failure> {
+    let cmd = &launch.manifest.mcp.command;
+    if cmd.contains('/') {
+        return Ok(seen_package(launch).join(cmd));
+    }
+    let found = which::which(cmd).map_err(|_| fail("MISSING_DEPENDENCY", format!("required program {cmd} is not on PATH")))?;
+    let real = super::state::resolved(&found);
+    if launch.hide.iter().map(|h| super::state::resolved(h)).any(|h| real.starts_with(&h)) {
+        return Err(fail("MISSING_DEPENDENCY", format!("{cmd} is at {}, inside a directory the sandbox hides; install it system-wide", real.display())));
+    }
+    Ok(found)
+}
+
+/// The child's whole environment, given the program it runs.
+pub fn environment(launch: &Launch<'_>, program: &Path) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    env.insert(
-        "PATH".to_string(),
-        std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()),
-    );
-    env.insert("HOME".to_string(), launch.data.to_string_lossy().into_owned());
-    env.insert("TMPDIR".to_string(), launch.data.join("tmp").to_string_lossy().into_owned());
+    let mut path = String::new();
+    if let Some(dir) = program.parent().filter(|d| !d.as_os_str().is_empty()) {
+        path.push_str(&dir.to_string_lossy());
+        path.push(':');
+    }
+    path.push_str("/usr/local/bin:/usr/bin:/bin");
+    env.insert("PATH".to_string(), path);
+    env.insert("HOME".to_string(), seen_data(launch).to_string_lossy().into_owned());
+    env.insert("TMPDIR".to_string(), seen_data(launch).join("tmp").to_string_lossy().into_owned());
     env.insert("LANG".to_string(), "C.UTF-8".to_string());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
     for (k, v) in &launch.manifest.mcp.env {
         env.insert(k.clone(), v.clone());
     }
@@ -149,21 +236,28 @@ fn scrub_value(v: Value, secrets: &[(String, String)]) -> Value {
 /// `CallToolResult`. Blocking: run it on a blocking thread.
 pub fn call(launch: &Launch<'_>, name: &str, arguments: Value) -> Result<Value, Failure> {
     std::fs::create_dir_all(launch.data.join("tmp")).map_err(|e| fail("SANDBOX_UNAVAILABLE", format!("data dir: {e}")))?;
+    offline_support().map_err(|why| fail("SANDBOX_UNAVAILABLE", why))?;
+    let pkg = seen_package(launch);
     // An argument that names a file the package lists means that file, wherever the tool runs.
-    let args: Vec<String> = launch
-        .manifest
-        .mcp
-        .args
-        .iter()
-        .map(|a| if launch.manifest.artifact.files.contains_key(a) { launch.package.join(a).to_string_lossy().into_owned() } else { a.clone() })
-        .collect();
-    let argv = wrap(&program(launch)?, &args)?;
+    let mut inner = Vec::new();
+    let prog = program(launch)?;
+    inner.push(prog.to_string_lossy().into_owned());
+    inner.extend(
+        launch.manifest.mcp.args.iter().map(|a| if launch.manifest.artifact.files.contains_key(a) { pkg.join(a).to_string_lossy().into_owned() } else { a.clone() }),
+    );
+    let argv = if cfg!(target_os = "linux") {
+        linux(launch.package, launch.data, &launch.hide, &inner)
+    } else if cfg!(target_os = "macos") {
+        macos(launch, &inner)
+    } else {
+        return Err(fail("SANDBOX_UNAVAILABLE", "this platform has no sandbox for local tools yet"));
+    };
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
         .current_dir(launch.data)
         .env_clear()
-        .envs(environment(launch))
+        .envs(environment(launch, &prog))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

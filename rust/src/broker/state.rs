@@ -73,6 +73,8 @@ pub struct Installed {
     pub digest: String,
     /// `sha256:` of the canonical manifest: the declarations a person consented against.
     pub manifest: String,
+    /// The publisher org and the key that signed it; a name stays with them.
+    pub publisher: String,
     pub key_id: String,
     pub installed_at: String,
 }
@@ -100,6 +102,9 @@ pub struct ConsentRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<String>,
     pub permissions: Vec<String>,
+    /// The release asked about (the installed manifest's digest); none for a connector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
     /// What a person is shown beside the permissions: the secrets the listing would read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
@@ -122,6 +127,11 @@ pub struct Grant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<String>,
     pub permission: String,
+    /// The release consented to: the installed manifest's digest when the person approved. An
+    /// upgrade, a downgrade or another publisher's package under the same name is a different
+    /// release and needs a new consent. None for a connector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
     pub granted_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
@@ -235,40 +245,48 @@ impl Paths {
         self.broker().join(".lock")
     }
 
-    /// Whether `path` is broker or trust state, which only the broker itself may write.
-    /// Symlinks are resolved through the nearest ancestor that exists, so a link elsewhere that
-    /// points in here is in here.
-    pub fn protects(&self, path: &Path) -> bool {
+    /// The directories only the broker writes: its state, the trusted keys, the installed tools.
+    pub fn held(&self) -> [PathBuf; 3] {
+        [self.broker(), self.root.join("trust"), self.tools()]
+    }
+
+    /// Whether `path` is, or (with `whole`) contains, state only the broker may write. The path
+    /// is resolved as the kernel would ([`resolved`]): a symlink elsewhere that points in here,
+    /// or a `..` that climbs back in, is in here.
+    pub fn protects(&self, path: &Path, whole: bool) -> bool {
         let target = resolved(path);
-        [self.broker(), self.root.join("trust")].iter().any(|d| target.starts_with(resolved(d)))
+        self.held().iter().map(|d| resolved(d)).any(|d| target.starts_with(&d) || (whole && d.starts_with(&target)))
     }
 }
 
-/// `path` with its longest existing prefix canonicalized and the rest appended, `..` refused.
+/// Where `path` really points, resolved the way the kernel would: component by component,
+/// following each symlink as it is reached and applying `..` to what it resolved to, so neither
+/// a link nor a `..` (`<root>/x/../broker`) leads anywhere this does not see.
 pub fn resolved(path: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut cur = path.to_path_buf();
-    loop {
-        if let Ok(real) = std::fs::canonicalize(&cur) {
-            let mut out = real;
-            for part in rest.iter().rev() {
-                out.push(part);
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => cur.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
             }
-            return out;
-        }
-        match (cur.file_name().map(|n| n.to_os_string()), cur.parent()) {
-            (Some(name), Some(parent)) => {
-                rest.push(name);
-                cur = parent.to_path_buf();
+            Component::Normal(name) => {
+                cur.push(name);
+                if let Ok(real) = std::fs::canonicalize(&cur) {
+                    cur = real;
+                }
             }
-            _ => return path.to_path_buf(),
         }
     }
+    cur
 }
 
-/// Holds `<root>/broker/.lock` while alive. A lock older than 30 s is a crashed holder's.
+/// Holds `<root>/broker/.lock` while alive. A lock older than five minutes is a crashed holder's.
 pub struct Lock {
     path: PathBuf,
+    token: String,
 }
 
 impl Lock {
@@ -278,13 +296,19 @@ impl Lock {
         let started = Instant::now();
         loop {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Self { path }),
+                Ok(mut f) => {
+                    let mut raw = [0u8; 8];
+                    getrandom::getrandom(&mut raw).map_err(|e| std::io::Error::other(e.to_string()))?;
+                    let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+                    std::io::Write::write_all(&mut f, token.as_bytes())?;
+                    return Ok(Self { path, token });
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let stale = std::fs::metadata(&path)
                         .and_then(|m| m.modified())
                         .ok()
                         .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > Duration::from_secs(30));
+                        .is_some_and(|age| age > Duration::from_secs(STALE_SECS));
                     if stale {
                         let _ = std::fs::remove_file(&path);
                         continue;
@@ -300,9 +324,16 @@ impl Lock {
     }
 }
 
+/// A lock older than this is a crashed holder's. Long enough for the largest install's copy.
+const STALE_SECS: u64 = 300;
+
 impl Drop for Lock {
+    /// Removes the lock only if it is still this holder's: one broken as stale and taken by
+    /// another process is that process's to remove.
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if std::fs::read_to_string(&self.path).is_ok_and(|t| t == self.token) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 

@@ -6,9 +6,11 @@ hanzoai/mcp#72 (epic hanzo-inc/app#562). Rust runtime only (`rust/src/broker/`);
 It does four things:
 
 1. **Installs a signed local MCP server in one call**, verifying it completely before a byte is
-   copied, and re-verifying it from disk before every call.
-2. **Runs it in a sandbox**: no network, no inherited environment, its own data directory.
-3. **Asks a person** before an agent may call it, or use a connection, and records the answer.
+   copied, and re-verifying it from disk just before every call.
+2. **Runs it in a sandbox**: no network, no inherited environment, the broker's state and the
+   person's home out of sight, the package read-only.
+3. **Asks a person** before an agent may call it or use a connection, for exactly that release,
+   and records the answer.
 4. **Uses outside accounts through Hanzo Cloud's connection broker**, so the OAuth token never
    reaches this machine, an agent, a prompt or a log.
 
@@ -21,18 +23,18 @@ Nothing here is a second vocabulary. It implements:
 | what | contract |
 |---|---|
 | package manifest | HIP-1335's one listing manifest (`kind: plugin`, `name`, `version`, `title`, `summary`, `publisher`, `permissions`, `artifact`), plus the amendment below |
+| canonical form and digests | HIP-1471 §3: RFC 8785 (JCS) over integers and NFC strings, duplicate members refused on the text; reproduces HIP-1471's `digest-vectors.json` byte for byte (`rust/tests/test_canonical_json.rs`) |
 | permissions | HIP-1335's one vocabulary: `read:<app>`, `write:<app>`, `spend`, `sandbox`, `connector:<provider>`, `network:<host>` (HIP-1471 `#/$defs/grant`) |
-| a grant | HIP-1335's delegation: narrower than the listing's ask, to one agent, with an expiry |
+| a grant | HIP-1335's delegation: narrower than the listing's ask, to one agent, for one release, with an expiry |
 | modes | HIP-1471 §7: `local`, `hybrid`, `sovereign`, `cloud` |
-| secrets | HIP-1471 §2.12 declarations by name; values at HIP-0136's `<org>/<app>/<NAME>@<env>` |
+| secrets | HIP-1471 §2.11 declarations by name; values at HIP-0136's `<org>/<app>/<NAME>@<env>` |
+| what cannot run here | HIP-1471's "disable, don't fail": the listing installs, its tools that need it report why they are unavailable |
 | dependencies | HIP-1471 `listingRef` (`listing`, `version`, `digest`) |
 | connections | hanzoai/cloud `plugin/provider` (`/v1/connection`, `/v1/provider`), through the fleet's `provider` subsystem |
 
 ## For the person
 
-Hanzo Desktop's buttons run these; they also work in a terminal. An agent cannot run the ones
-that consent (the exec classifier refuses them outright, and the fs tool refuses writes to the
-broker's files).
+Hanzo Desktop's buttons run these; they also work in a terminal.
 
 ```bash
 hanzo-mcp broker trust acme <base64 ed25519 public key> --name "Acme"
@@ -51,6 +53,10 @@ hanzo-mcp broker approve req_0a1b2c3d4e5f --ttl-secs 86400
 ```
 
 ```bash
+hanzo-mcp broker revoke assistant --listing notes --permission read:notes
+```
+
+```bash
 hanzo-mcp broker mode hybrid
 ```
 
@@ -58,63 +64,96 @@ hanzo-mcp broker mode hybrid
 hanzo-mcp broker audit
 ```
 
-`deny <request>` refuses a request; `status` shows the mode, what is installed, whether this
-machine can sandbox offline, and whether the audit chain is intact.
+Also: `deny <request>`; `revoke <agent>` with no `--permission` (everything that agent holds);
+`untrust <key>` (listings it signed stop running); `uninstall <listing>` (registry entry, every
+grant on it, its files); `disconnect <provider>` (for every agent, here and in the cloud);
+`status`. `install` of an older version than the active one is a rollback, which only a person
+may do.
 
 ## For the agent
 
 | action | what it does |
 |---|---|
-| `status`, `trust`, `audit` | read the mode, the trusted publishers, the audit chain |
-| `discover` | every installed listing, re-verified now: verified or why not, its tools and what each needs |
+| `status`, `trust`, `audit` | the mode, the trusted publishers, the audit chain |
+| `discover` | every installed listing, re-verified now: verified or why not, what is disabled here and why, its tools and what each needs |
 | `install {path}` | verify and install a signed package (it can then do nothing until a person grants) |
-| `request {listing?, permissions, reason, ttlSecs?}` | ask a person; for a listing, a subset of what it asks; with no listing, `connector:<provider>` |
+| `request {listing?, permissions, reason, ttlSecs?}` | ask a person; for a listing, a subset of what it asks (the person is shown the secrets a `sandbox` grant releases); with no listing, `connector:<provider>`; `ttlSecs` 1 second to a year |
 | `grants`, `revoke {listing?, permission}` / `revoke {request}` | its own grants; dropping one needs no approval |
 | `call {listing, name, arguments}` | run one MCP tool of an installed listing in the sandbox |
-| `connections`, `connect`, `poll`, `reconnect`, `disconnect`, `use {provider, op, input}` | connections through Hanzo Cloud |
+| `connections`, `connect`, `poll`, `reconnect`, `disconnect`, `use {provider, op, input}` | connections through Hanzo Cloud; `reconnect` and `disconnect` need the agent's own `connector:<provider>` grant |
 
 The agent is the one the MCP process was started for (`HANZO_AGENT_ID`); a tool argument cannot
-name another. A grant to one agent is not a grant to any other.
+name another. A grant to one agent is not a grant to any other. Clients that do not set
+`HANZO_AGENT_ID` all act as `default`, so per-agent delegation needs each agent's MCP process
+started with its own id.
+
+## Install rules
+
+- Signature by a trusted key, every file listed with its sha256, nothing unlisted, no symlinks,
+  no path that climbs out, no credential-shaped string anywhere, HIP-1335 vocabulary only, a
+  `sandbox` ask (it runs code), dependencies present.
+- A listing name belongs to the publisher and key that first installed it (`NAME_TAKEN`).
+- A version is immutable: another manifest or other files under an installed version is
+  `VERSION_CONFLICT`.
+- An agent cannot install an older version than the active one (`DOWNGRADE`); a person can.
 
 ## What a call checks, in order
 
-1. The listing is installed, and its files **and** manifest on disk are still exactly what was
+1. The listing is installed, and its files **and** manifest on disk are exactly what was
    installed (`DIGEST_MISMATCH`, `CHANGED`), signed by a key trusted now.
 2. Its dependencies are present (`MISSING_DEPENDENCY`).
 3. The tool is one the manifest declares (`UNKNOWN_TOOL`).
-4. This agent holds `sandbox` and the tool's permissions on this listing, unexpired
-   (`PERMISSION_DENIED`, naming what is missing).
-5. Each declared secret resolves; a required one that does not blocks this listing only
+4. Nothing it needs is unavailable here (`DISABLED`, with HIP-1471 reasons such as
+   `egress-closed:network:api.example.com`).
+5. This agent holds `sandbox` and the tool's permissions on **this release**, unexpired
+   (`PERMISSION_DENIED`, naming what is missing). A new version is a new consent.
+6. Each declared secret resolves; a required one that does not blocks this listing only
    (`SECRET_UNAVAILABLE`, naming its path).
-6. The sandbox can take the process off the network (`SANDBOX_UNAVAILABLE` otherwise; never run
-   with a network it may not have).
+7. Re-verified once more, then started in the sandbox (`SANDBOX_UNAVAILABLE` if the machine
+   cannot sandbox; never run with less).
 
-Then the server is started, `initialize`d and called; the answer is scrubbed of the secrets it
-was given and of anything credential-shaped, and a receipt is written.
+The answer is scrubbed of the secrets it was given and of anything credential-shaped, and a
+receipt is written. Nothing that changes state happens unless its receipt can be written
+(`AUDIT_UNAVAILABLE`).
+
+## The sandbox
+
+Linux: `unshare --user --map-current-user --net --mount`. Inside, there is no network. The
+package is read-only at `/run/hanzo/pkg`, and the listing's own data directory is at
+`/run/hanzo/data` (its `HOME`, `TMPDIR` and working directory). Empty filesystems cover the
+person's home, the broker's root (consent, trust, other tools, the audit trail), `/tmp`,
+`/var/tmp`, `/dev/shm` and the rest of `/run` (session bus, keyring, sockets). The environment
+is built from nothing: a system `PATH` plus the required program's directory, `HOME`,
+`TMPDIR`, `LANG`, `PYTHONDONTWRITEBYTECODE`, the manifest's non-secret `env`, and the
+declared secrets.
+
+macOS: `sandbox-exec` with network denied, the home and the broker's root denied, and the
+package and data directory allowed back. **This is built but has not been run on a Mac.**
+
+Windows: no sandbox yet, so local tools refuse to run.
 
 ## Modes
 
 | mode | local tools | connections | secrets from |
 |---|---|---|---|
-| `local` (the default until a person chooses) | offline sandbox | off (`DISABLED_IN_MODE`) | device keychain |
-| `hybrid` | offline sandbox | through Hanzo Cloud, per grant | device keychain |
-| `sovereign` | offline sandbox | off: Hanzo Cloud's broker is a Hanzo-hosted dependency | KMS (`HANZO_KMS_URL`, the operator's) |
-| `cloud` | offline sandbox | through Hanzo Cloud, per grant | KMS |
-
-A connection can be revoked in any mode; the revocation is enforced locally at once, and sent
-to the cloud when the mode allows.
+| `local` (the default until a person chooses) | sandboxed; `network:` tools disabled (`egress-closed`) | off (`DISABLED_IN_MODE`) | device keychain |
+| `hybrid` | sandboxed; `network:` tools disabled (`egress-unsupported`) | through Hanzo Cloud, per grant | device keychain |
+| `sovereign` | as hybrid | off: Hanzo Cloud's broker is a Hanzo-hosted dependency | the operator's KMS only (`HANZO_KMS_URL`, never `*.hanzo.ai`) |
+| `cloud` | as hybrid | through Hanzo Cloud, per grant | KMS |
 
 ## Connections
 
-`connect` starts the cloud's device flow and answers `verifyUrl` and `userCode` for the person;
-the flow handle stays local. `poll` completes it. `use` runs `POST /v1/provider/{provider}/run`
-with the token the cloud holds. An expired connection is refreshed (`POST
-/v1/connection/{id}/refresh`) before the call, and once more if the cloud answers that the
-credential lapsed. `disconnect` marks it revoked, removes every agent's `connector:<provider>`
-grant, then `DELETE /v1/connection/{id}`.
+- `connect` starts the cloud's device flow and returns `verifyUrl` and `userCode` for the
+  person. The flow handle stays local, and `poll` completes it.
+- `use` runs `POST /v1/provider/{provider}/run` with the token the cloud holds.
+- An expired connection (by its `expiresAt`) is refreshed before the call. If the cloud refuses
+  a call as expired, the credential is refreshed and the call is **not** repeated: it may have
+  acted before failing. The agent gets `EXPIRED_REFRESHED` and calls again.
+- `disconnect` marks the connection revoked, removes every agent's `connector:<provider>`
+  grant, then `DELETE /v1/connection/{id}`.
 
-The router refuses `provider get_connection_by_id_token` (`WITHHELD`): that endpoint answers a
-raw access token, which no agent is given.
+The router refuses `provider get_connection_by_id_token` in any spelling (`WITHHELD`): that
+endpoint answers a raw access token, which no agent is given.
 
 ## Proposed amendment to HIP-1335 (with hanzoai/hips#45)
 
@@ -122,48 +161,55 @@ HIP-1335's manifest covers a listing whose artifact is one blob reviewed in the 
 offline install needs three more things. Proposed, not yet accepted:
 
 1. **`artifact.files`** for a package directory: `{ "<path>": "sha256:<hex>" }` for every file.
-   `artifact.hash` is the SHA-256 of the canonical JSON of `artifact.files`, and `artifact.size`
-   their total bytes, so "the bytes match the hash" keeps its meaning.
+   `artifact.hash` is the HIP-1471 digest of `artifact.files`, and `artifact.size` their total
+   bytes, so "the bytes match the hash" keeps its meaning.
 2. **`mcp`** for a `plugin` of the MCP-server form: `command`, `args`, `requires` (a program, or
-   a `listingRef`), non-secret `env`, `secrets` (HIP-1471 §2.12 shape, the `app` being the
+   a `listingRef`), non-secret `env`, `secrets` (HIP-1471 §2.11 shape, the `app` being the
    listing), and `tools: [{ name, description, permissions }]`, each tool's permissions a subset
    of the listing's.
 3. **A detached signature** (`hanzo-listing.sig`: `{ keyId, alg: "ed25519", sig }` over the
-   canonical manifest) by a publisher key, so provenance verifies with no network. In the
-   cloud the publisher is the IAM org that owns the listing; offline, it is the key a person
-   trusted.
-
-Canonical JSON here is: object keys sorted at every depth, no insignificant whitespace,
-strings and numbers as serde_json writes them. HIP-1471 defines its own canonicalization; the
-two should become one, and this one changes to match it when HIP-1471 is accepted.
+   manifest's HIP-1471 canonical form) by a publisher key, so provenance verifies with no
+   network. In the cloud the publisher is the IAM org that owns the listing; offline, it is the
+   key a person trusted.
 
 ## Not done here, said plainly
 
-- **A tool cannot have the network.** A listing that asks `network:<host>` is refused at install
-  (`NETWORK_UNSUPPORTED`): holding a process to one host is HIP-0143's egress boundary, which
-  this runtime does not have. `spend` and `connector:<provider>` are refused for local plugins
-  (`PERMISSION_UNSUPPORTED`): the agent uses connections through the broker instead.
-- **Filesystem isolation.** The sandbox takes away the network and the environment, not the
-  filesystem: a tool can read what its OS user can read. That is the Visor microVM's job
-  (hanzo-inc/universe#224).
-- **Consent holds against an agent that cannot run arbitrary code as the person; not yet
-  against one that can.** The broker's files belong to the person's OS user. The fs tool
-  refuses writes to `~/.hanzo/broker` and `~/.hanzo/trust`, and the exec classifier refuses
-  `hanzo-mcp broker approve|deny|trust|mode` however the binary is named (on PATH, by path, a
-  copy in the workspace, inside `sh -c`). But `exec` runs workspace scripts and `python3 -c`
-  without asking, and those can write the consent file directly. So today consent binds an
-  agent served without `exec` and `computer` (for example `hanzo-mcp --tools hanzo,fs,code`),
-  and does not bind one with them. Closing it needs an OS boundary between the agent and the
-  person: a separate OS user, or the Visor microVM (hanzo-inc/universe#224).
-- **Platforms.** Proved on Linux (user and network namespaces, libsecret). macOS uses
-  `sandbox-exec` and `security find-generic-password`: built, not run here. Windows has no
-  offline sandbox or keychain reader yet, so local tools refuse to run there.
+- **Consent binds an agent that cannot run arbitrary code as the person, and not yet one that
+  can.** The broker's files belong to the person's OS user. The fs tool refuses writes to the
+  broker's state, trust and tools, resolving `..` and symlinks as the kernel does. The exec
+  classifier refuses `broker approve|deny|trust|untrust|mode|revoke|uninstall|disconnect`, in
+  any case, whether the binary is on PATH, run by path or wrapped in `sh -c`.
+
+  That rule matches the file name `hanzo-mcp`. A copy under another name (`cp hanzo-mcp /tmp/hm`),
+  `cargo run -- broker approve` or `xargs` still get through it. So do workspace scripts and
+  `python3 -c`, which `exec` runs without asking and which can write the consent file directly.
+  So today consent binds an agent served without `exec` and `computer` (for example
+  `hanzo-mcp --tools hanzo,fs,code`), and does not bind one with them.
+
+  Closing that needs a boundary the agent cannot cross: a separate OS user, the Visor microVM
+  (hanzo-inc/universe#224), or consent held by Hanzo Desktop behind a token the agent never sees.
+- **The audit chain has no key.** It finds an edited, reordered or dropped receipt, and receipts
+  cut off the end (through `audit.head`). Anyone who can write the broker's directory as the
+  person's OS user can rewrite the file and its head consistently.
+- **No per-host egress.** A listing may ask `network:<host>`; its tools that need it are
+  disabled. Holding a process to one host is HIP-0143's egress boundary. `spend` and
+  `connector:<provider>` are disabled for local plugins likewise: nothing from the market
+  receives the installer's balance or connection.
+- **System directories stay readable** to a sandboxed tool (`/usr`, `/etc`); a program needs
+  them. The microVM is what removes those too.
+- **Two connection paths exist.** The existing `connectors` tool reads KMS-sealed tokens and
+  calls vendor APIs directly. This broker never handles a token. Which one stays is a decision,
+  not made here.
+- **Platforms.** Proved on Linux. macOS is built, not run. Windows refuses local tools.
 - **TypeScript.** The `@hanzo/mcp` TypeScript runtime does not carry the broker.
 
 ## Rollout and rollback
 
-New behaviour only: nothing existing changes except that the router now refuses one raw-token
-operation, the fs tool refuses writes under `~/.hanzo/broker` and `~/.hanzo/trust`, and the
-classifier refuses `hanzo-mcp broker approve|deny|trust|mode`. To roll back, revert the PR;
-state under `~/.hanzo/broker`, `~/.hanzo/tools` and `~/.hanzo/trust` is inert without it and can
-be left or removed by the person.
+New behaviour only, apart from these changes to existing tools:
+- the router refuses one raw-token operation;
+- the fs tool refuses writes under `~/.hanzo/broker`, `~/.hanzo/trust` and `~/.hanzo/tools`;
+- the classifier refuses the person's broker commands to agents, and applies the `hanzo-mcp`
+  rules to a copy run by path (running a workspace-built `./target/debug/hanzo-mcp` is now
+  "ask", the same as the bare name).
+
+To roll back, revert the PR. State under `~/.hanzo/{broker,tools,trust}` is inert without it.

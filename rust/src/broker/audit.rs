@@ -1,15 +1,22 @@
 //! Audit receipts: one JSON line per decision the broker makes, in `<root>/broker/audit.jsonl`.
 //!
 //! Each receipt carries the hash of the one before it (`prev`) and its own (`hash`, BLAKE3 over
-//! `prev` and the receipt's canonical body), so a line edited, dropped or reordered breaks the
-//! chain at that line and [`verify`] says where. Every text field passes through `redact` before
-//! it is written: a receipt names what was asked and what was decided, never a credential.
+//! `prev` and the receipt's canonical body), so a line edited, dropped from the middle or
+//! reordered breaks the chain at that line and [`verify`] says where. The newest receipt's
+//! `seq` and `hash` are also kept in `audit.head`, so receipts cut off the end are found too.
+//! Every text field passes through `redact` before it is written: a receipt names what was
+//! asked and what was decided, never a credential.
+//!
+//! What this does not do: the chain has no key. Whoever can write the broker's directory as the
+//! person's OS user can rewrite the whole file and its head consistently. The fs tool refuses
+//! that to agents and the sandbox hides the directory from tools; against the OS user itself,
+//! the chain is evidence, not proof.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Write;
 
-use super::manifest::canonical;
+use super::jcs::canonical;
 use super::state::{now, Lock, Paths};
 use hanzo_actions::redact::redact;
 
@@ -68,6 +75,22 @@ fn last(paths: &Paths) -> std::io::Result<Option<Receipt>> {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+struct Head {
+    seq: u64,
+    hash: String,
+}
+
+fn head_path(paths: &Paths) -> std::path::PathBuf {
+    paths.broker().join("audit.head")
+}
+
+/// Whether a receipt can be appended now. A decision that changes something is not made unless
+/// it can be recorded: callers check this under the lock before they act.
+pub fn ready(paths: &Paths, _held: &Lock) -> std::io::Result<()> {
+    last(paths).map(|_| ())
+}
+
 /// Appends a receipt for `event`. The caller holds the broker lock, which `_held` proves.
 pub fn append(paths: &Paths, _held: &Lock, event: Event<'_>) -> std::io::Result<Receipt> {
     let tail = last(paths)?;
@@ -101,14 +124,20 @@ pub fn append(paths: &Paths, _held: &Lock, event: Event<'_>) -> std::io::Result<
     line.push(b'\n');
     f.write_all(&line)?;
     f.sync_data()?;
+    super::state::save(&head_path(paths), &Head { seq: r.seq, hash: r.hash.clone() })?;
     Ok(r)
 }
 
 /// Reads the chain back. `Err((seq, why))` names the first receipt that does not hold.
 pub fn verify(paths: &Paths) -> Result<Vec<Receipt>, (u64, String)> {
+    let head: Option<Head> = match std::fs::read(head_path(paths)) {
+        Ok(b) => Some(serde_json::from_slice(&b).map_err(|e| (0, format!("audit.head: {e}")))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err((0, e.to_string())),
+    };
     let text = match std::fs::read_to_string(paths.audit()) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err((0, e.to_string())),
     };
     let mut out = Vec::new();
@@ -128,6 +157,12 @@ pub fn verify(paths: &Paths) -> Result<Vec<Receipt>, (u64, String)> {
         prev = r.hash.clone();
         want_seq += 1;
         out.push(r);
+    }
+    match (&head, out.last()) {
+        (None, None) => {}
+        (Some(h), Some(r)) if h.seq == r.seq && h.hash == r.hash => {}
+        (Some(h), _) => return Err((h.seq, format!("audit.head says receipt {} is the newest; the file ends at {}", h.seq, out.len()))),
+        (None, Some(_)) => return Err((0, "audit.head is missing".into())),
     }
     Ok(out)
 }

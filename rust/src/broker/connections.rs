@@ -17,7 +17,7 @@
 
 use serde_json::{json, Map, Value};
 
-use super::state::{now, ConnectionStatus};
+use super::state::ConnectionStatus;
 use crate::hanzo_api::HanzoApi;
 
 pub struct Cloud {
@@ -125,8 +125,4 @@ pub fn status_str(s: ConnectionStatus) -> &'static str {
         ConnectionStatus::Active => "active",
         ConnectionStatus::Revoked => "revoked",
     }
-}
-
-pub fn stamp() -> String {
-    now()
 }

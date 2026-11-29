@@ -145,8 +145,11 @@ enum Cmd {
 
 #[derive(Subcommand, Debug)]
 enum BrokerCmd {
-    /// Verify and install the signed tool package in DIR.
+    /// Verify and install the signed tool package in DIR (an older version than the active one
+    /// rolls back; only a person may do that).
     Install { dir: PathBuf },
+    /// Remove an installed listing, every grant on it, and its files.
+    Uninstall { listing: String },
     /// List the requests waiting for a decision, from every agent.
     Requests,
     /// Grant what a request asked for.
@@ -158,6 +161,19 @@ enum BrokerCmd {
     },
     /// Refuse a request.
     Deny { request: String },
+    /// Take back what an agent was granted: one permission (with --listing unless a
+    /// connector), or every grant the agent holds when --permission is left out.
+    Revoke {
+        agent: String,
+        #[clap(long)]
+        listing: Option<String>,
+        #[clap(long)]
+        permission: Option<String>,
+    },
+    /// Stop trusting a publisher key; listings it signed stop running.
+    Untrust { id: String },
+    /// Revoke a connection for every agent, here and in Hanzo Cloud.
+    Disconnect { provider: String },
     /// Trust packages signed with this ed25519 public key (base64).
     Trust {
         id: String,
@@ -180,7 +196,11 @@ async fn broker(cmd: BrokerCmd) -> Result<()> {
     use hanzo_mcp::broker::{state::Mode, Broker};
     let b = Broker::from_env();
     let out = match cmd {
-        BrokerCmd::Install { dir } => b.install(&dir),
+        BrokerCmd::Install { dir } => b.install(&dir, true),
+        BrokerCmd::Uninstall { listing } => b.uninstall(&listing),
+        BrokerCmd::Revoke { agent, listing, permission } => b.take_back(&agent, listing.as_deref(), permission.as_deref()),
+        BrokerCmd::Untrust { id } => b.untrust(&id),
+        BrokerCmd::Disconnect { provider } => b.disconnect_provider(&provider).await,
         BrokerCmd::Requests => b.pending(),
         BrokerCmd::Approve { request, ttl_secs } => b.approve(&request, ttl_secs),
         BrokerCmd::Deny { request } => b.deny(&request),

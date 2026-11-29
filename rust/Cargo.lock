@@ -1317,6 +1317,7 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "unicode-normalization",
  "walkdir",
  "webpki-roots",
  "which",

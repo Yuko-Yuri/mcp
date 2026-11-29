@@ -163,9 +163,10 @@ impl FsTool {
     }
 }
 
-/// Refuses a change to the local tool broker's consent, trust and audit state. Those record what
-/// a person allowed; an agent that could write them could allow itself anything. A remove or
-/// move of a directory that holds them is refused too.
+/// Refuses a change to the local tool broker's consent, trust, audit and installed-tool state.
+/// Those record what a person allowed, and what they allowed it for; an agent that could write
+/// them could allow itself anything. A remove or move of a directory that holds them is refused
+/// too, and paths are resolved as the kernel would, `..` and symlinks included.
 fn protected(action: &str, a: &FsToolArgs) -> Option<Refused> {
     let mut targets: Vec<(PathBuf, bool)> = Vec::new();
     let named = |u: Option<&str>| u.filter(|u| !u.is_empty()).map(|raw| PathBuf::from(raw.strip_prefix("file://").unwrap_or(raw)));
@@ -185,14 +186,11 @@ fn protected(action: &str, a: &FsToolArgs) -> Option<Refused> {
         _ => return None,
     }
     let broker = crate::broker::state::Paths::from_env();
-    let held = [broker.broker(), broker.root.join("trust")];
-    let norm = crate::broker::state::resolved;
     for (target, whole) in targets {
-        let hit = broker.protects(&target) || (whole && held.iter().any(|h| norm(h).starts_with(norm(&target))));
-        if hit {
+        if broker.protects(&target, whole) {
             return Some(Refused(
                 "PROTECTED",
-                format!("{} is the tool broker's consent and trust state; a person changes it with hanzo-mcp broker", target.display()),
+                format!("{} is the tool broker's consent, trust or installed-tool state; a person changes it with hanzo-mcp broker", target.display()),
             ));
         }
     }

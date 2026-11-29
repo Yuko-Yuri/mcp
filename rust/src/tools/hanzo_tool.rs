@@ -482,7 +482,8 @@ fn actions_for(service: &str) -> Vec<&'static str> {
 
 /// Operations that answer with a raw credential, and why an agent is not given them.
 fn withheld(service: &str, action: &str) -> Option<&'static str> {
-    match (service, action) {
+    let action = action.trim().to_ascii_lowercase().replace('-', "_");
+    match (service, action.as_str()) {
         ("provider", "get_connection_by_id_token") => Some(
             "a connection's token stays with the cloud broker; run the call through it with hanzo resource=broker action=use",
         ),

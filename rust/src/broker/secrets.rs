@@ -36,6 +36,14 @@ pub async fn resolve(app: &str, name: &str, mode: Mode, api: &HanzoApi) -> Resul
     if mode.device_secrets() {
         return keychain(&full);
     }
+    if mode == Mode::Sovereign {
+        // No Hanzo-hosted dependency at run time (HIP-1471 §7): the operator's own KMS, named.
+        let kms = std::env::var("HANZO_KMS_URL").unwrap_or_default();
+        let host = reqwest::Url::parse(&kms).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default();
+        if host.is_empty() || host == "hanzo.ai" || host.ends_with(".hanzo.ai") {
+            return Err("a sovereign workspace reads secrets from the operator's own KMS: set HANZO_KMS_URL to it".into());
+        }
+    }
     let (key, env) = full.rsplit_once('@').unwrap_or((full.as_str(), "prod"));
     Ok(kms_get_secret(api, key, env).await)
 }

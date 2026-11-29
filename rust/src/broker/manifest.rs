@@ -9,11 +9,12 @@
 //!   so "the bytes match the hash" keeps its HIP-1335 meaning for a directory.
 //! - `mcp`: how the sandbox launches it (`command`, `args`), what it `requires` (a program on PATH,
 //!   or a listing pinned as HIP-1471's `listingRef`), its non-secret `env`, the `secrets` it reads
-//!   (HIP-1471 §2.12 declarations, by name; never a value), and the MCP `tools` it serves with the
+//!   (HIP-1471 §2.11 declarations, by name; never a value), and the MCP `tools` it serves with the
 //!   permissions each needs, a subset of the listing's.
 //!
-//! and a detached `hanzo-listing.sig`: an ed25519 signature over the manifest's canonical bytes
-//! by a publisher key the person trusts, which is what lets install verify provenance offline.
+//! and a detached `hanzo-listing.sig`: an ed25519 signature over the manifest's canonical form
+//! (HIP-1471 §3: RFC 8785 over integers and NFC strings, duplicate members refused) by a
+//! publisher key the person trusts, which is what lets install verify provenance offline.
 //!
 //! Nothing else may be in the package: a file the manifest does not name, a symlink, a path that
 //! climbs out, a digest that does not match, an untrusted key or a signature that does not verify
@@ -91,7 +92,7 @@ pub struct ToolDecl {
     pub permissions: Vec<String>,
 }
 
-/// HIP-1471 §2.12: a secret the app reads, by name. Its value lives at
+/// HIP-1471 §2.11: a secret the app reads, by name. Its value lives at
 /// `<org>/<app>/<NAME>@<env>` (HIP-0136) and is never in a manifest.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -177,43 +178,7 @@ pub struct Verified {
     pub files: Vec<(String, Vec<u8>)>,
 }
 
-/// JSON with object keys sorted and no insignificant whitespace, so a manifest signs and
-/// verifies the same whatever wrote it. Strings and numbers are serde_json's own spelling.
-pub fn canonical(value: &Value) -> String {
-    let mut out = String::new();
-    write_canonical(value, &mut out);
-    out
-}
-
-fn write_canonical(value: &Value, out: &mut String) {
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push('{');
-            for (i, k) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(k).unwrap_or_default());
-                out.push(':');
-                write_canonical(&map[*k], out);
-            }
-            out.push('}');
-        }
-        Value::Array(items) => {
-            out.push('[');
-            for (i, v) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_canonical(v, out);
-            }
-            out.push(']');
-        }
-        other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
-    }
-}
+pub use super::jcs::canonical;
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -221,10 +186,28 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `artifact.hash` for a `files` map.
+/// `artifact.hash` for a `files` map: the HIP-1471 digest of it.
 pub fn files_hash(files: &BTreeMap<String, String>) -> String {
-    let v = serde_json::to_value(files).unwrap_or(Value::Null);
-    format!("sha256:{}", sha256_hex(canonical(&v).as_bytes()))
+    super::jcs::digest(&serde_json::to_value(files).unwrap_or(Value::Null))
+}
+
+/// Why a permission a local plugin may ask cannot be honoured by this runtime, as HIP-1471's
+/// plan names a disabled capability; `None` when it can be. A listing that asks one still
+/// installs ("disable, don't fail"): the tools that need it report themselves unavailable.
+pub fn unavailable(permission: &str, mode: super::state::Mode) -> Option<String> {
+    if permission.starts_with("network:") {
+        return Some(if mode == super::state::Mode::Local {
+            format!("egress-closed:{permission}")
+        } else {
+            // HIP-1400 `partial`: holding a process to one host is HIP-0143's egress boundary.
+            format!("egress-unsupported:{permission}")
+        });
+    }
+    if permission == "spend" || permission.starts_with("connector:") {
+        // Nothing from the market receives the installer's balance or connection (HIP-1335).
+        return Some(format!("local-plugin-unsupported:{permission}"));
+    }
+    None
 }
 
 /// HIP-1471 `id`: one lowercase path segment.
@@ -246,6 +229,46 @@ pub fn semver_ok(v: &str) -> bool {
     nums.len() == 3
         && nums.iter().all(num)
         && pre.is_none_or(|p| p.split('.').all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')))
+}
+
+/// Orders two semver strings (precedence per semver 2.0.0 §11); unparsable sorts lowest.
+pub fn semver_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn split(v: &str) -> Option<([u64; 3], Option<Vec<String>>)> {
+        if !semver_ok(v) {
+            return None;
+        }
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) => (c, Some(p.split('.').map(str::to_string).collect())),
+            None => (v, None),
+        };
+        let n: Vec<u64> = core.split('.').map(|x| x.parse().unwrap_or(0)).collect();
+        Some(([n[0], n[1], n[2]], pre))
+    }
+    match (split(a), split(b)) {
+        (None, None) => Ordering::Equal,
+        (None, _) => Ordering::Less,
+        (_, None) => Ordering::Greater,
+        (Some((ca, pa)), Some((cb, pb))) => ca.cmp(&cb).then_with(|| match (pa, pb) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(x), Some(y)) => {
+                for (i, j) in x.iter().zip(y.iter()) {
+                    let o = match (i.parse::<u64>(), j.parse::<u64>()) {
+                        (Ok(m), Ok(n)) => m.cmp(&n),
+                        (Ok(_), Err(_)) => Ordering::Less,
+                        (Err(_), Ok(_)) => Ordering::Greater,
+                        _ => i.cmp(j),
+                    };
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                x.len().cmp(&y.len())
+            }
+        }),
+    }
 }
 
 /// HIP-1471 `digest`.
@@ -361,18 +384,6 @@ pub fn validate(m: &Manifest, raw: &Value) -> Result<(), Rejection> {
     if !asked.contains("sandbox") {
         return bad("a local plugin runs code, so it asks `sandbox`".into());
     }
-    if let Some(p) = m.permissions.iter().find(|p| p.starts_with("network:")) {
-        return Err(Rejection::new(
-            "NETWORK_UNSUPPORTED",
-            format!("{p}: this runtime runs local tools with no network and cannot hold one to a single host; use a connector, or the tool plane"),
-        ));
-    }
-    if let Some(p) = m.permissions.iter().find(|p| *p == "spend" || p.starts_with("connector:")) {
-        return Err(Rejection::new(
-            "PERMISSION_UNSUPPORTED",
-            format!("{p}: a local plugin never holds the installer's balance or connection; the agent uses connectors through the broker"),
-        ));
-    }
 
     let files = &m.artifact.files;
     for (path, digest) in files {
@@ -437,8 +448,8 @@ pub fn validate(m: &Manifest, raw: &Value) -> Result<(), Rejection> {
 
 /// Verifies `sig` over `manifest_bytes` against `trust`, then the manifest's declarations.
 pub fn verify_signed(manifest_bytes: &[u8], signature_bytes: &[u8], trust: &TrustStore) -> Result<(Manifest, String), Rejection> {
-    let value: Value = serde_json::from_slice(manifest_bytes)
-        .map_err(|e| Rejection::new("INVALID_MANIFEST", format!("{MANIFEST} is not JSON: {e}")))?;
+    let value: Value = super::jcs::parse(manifest_bytes)
+        .map_err(|e| Rejection::new("INVALID_MANIFEST", format!("{MANIFEST} is not canonicalizable JSON (HIP-1471 section 3): {e}")))?;
     let sig: Signature = serde_json::from_slice(signature_bytes)
         .map_err(|e| Rejection::new("BAD_SIGNATURE", format!("{SIGNATURE} is not a signature record: {e}")))?;
     if sig.alg != "ed25519" {
@@ -523,8 +534,8 @@ pub fn verify_dir(dir: &Path, trust: &TrustStore) -> Result<Verified, Rejection>
         return Err(Rejection::new("DIGEST_MISMATCH", format!("the files total {size} bytes, artifact.size says {}", manifest.artifact.size)));
     }
     let digest = manifest.artifact.hash.clone();
-    let raw: Value = serde_json::from_slice(&manifest_bytes).unwrap_or(Value::Null);
-    let manifest_digest = format!("sha256:{}", sha256_hex(canonical(&raw).as_bytes()));
+    let raw = super::jcs::parse(&manifest_bytes).map_err(|e| Rejection::new("INVALID_MANIFEST", e))?;
+    let manifest_digest = super::jcs::digest(&raw);
     Ok(Verified { manifest, manifest_bytes, signature_bytes, key_id, digest, manifest_digest, files })
 }
 
@@ -555,6 +566,16 @@ mod tests {
         assert!(!semver_ok("1.0") && !semver_ok("01.0.0") && !semver_ok("latest") && !semver_ok("1.0.0-"));
         assert!(id_ok("notes") && id_ok("acme-notes"));
         assert!(!id_ok("acme.notes") && !id_ok("-x") && !id_ok("Notes") && !id_ok("../x"));
+    }
+
+    #[test]
+    fn semver_precedence() {
+        use std::cmp::Ordering::*;
+        assert_eq!(semver_cmp("1.0.0", "2.0.0"), Less);
+        assert_eq!(semver_cmp("1.10.0", "1.9.0"), Greater);
+        assert_eq!(semver_cmp("1.0.0-rc.1", "1.0.0"), Less);
+        assert_eq!(semver_cmp("1.0.0-rc.2", "1.0.0-rc.10"), Less);
+        assert_eq!(semver_cmp("1.0.0", "1.0.0"), Equal);
     }
 
     #[test]

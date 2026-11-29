@@ -23,6 +23,7 @@
 
 pub mod audit;
 pub mod connections;
+pub mod jcs;
 pub mod manifest;
 pub mod sandbox;
 pub mod secrets;
@@ -37,6 +38,9 @@ use state::{
     expired, load, now, save, Connection, ConnectionStatus, Connections, Consent, ConsentRequest, Grant, Installed, Lock, Mode, Paths,
     Policy, Registry, RequestStatus,
 };
+
+/// The longest a grant may last before it is asked for again: a year.
+pub const MAX_TTL: u64 = 365 * 24 * 3600;
 
 pub const ACTIONS: &[&str] = &[
     "status", "discover", "install", "request", "grants", "revoke", "call", "connections", "connect", "poll", "reconnect", "disconnect",
@@ -139,6 +143,22 @@ impl Broker {
         audit::append(&self.paths, lock, Event { kind, agent: &self.agent, subject, permissions, outcome, reason }).ok()
     }
 
+    /// The lock, once the audit trail can take a receipt: nothing that changes state happens
+    /// unless it can be recorded.
+    fn begin(&self, action: &str) -> Result<Lock, Value> {
+        let lock = Lock::take(&self.paths).map_err(|e| err(action, "STATE", e.to_string()))?;
+        audit::ready(&self.paths, &lock).map_err(|e| err(action, "AUDIT_UNAVAILABLE", format!("the audit trail cannot take a receipt, so nothing was done: {e}")))?;
+        Ok(lock)
+    }
+
+    /// `v` with its receipt, or an error saying the change was made but not recorded.
+    fn receipted(action: &str, v: Value, r: Option<audit::Receipt>) -> Value {
+        match r {
+            Some(_) => with_receipt(v, &r),
+            None => err(action, "AUDIT_UNAVAILABLE", "done, but its receipt could not be written; check the disk and hanzo-mcp broker audit"),
+        }
+    }
+
     /// Records one event under its own lock.
     fn note(&self, kind: &str, subject: &str, permissions: &[String], outcome: &str, reason: &str) -> Option<audit::Receipt> {
         let lock = Lock::take(&self.paths).ok()?;
@@ -152,7 +172,7 @@ impl Broker {
             "status" => self.status(),
             "discover" => self.discover(),
             "install" => match s(p, "path") {
-                Some(path) => self.install(std::path::Path::new(path)),
+                Some(path) => self.install(std::path::Path::new(path), false),
                 None => err(action, "INVALID_ARGS", "install: path (a package directory) is required"),
             },
             "request" => self.request(p),
@@ -235,8 +255,23 @@ impl Broker {
         Ok(())
     }
 
-    fn tools_view(m: &manifest::Manifest) -> Vec<Value> {
-        m.mcp.tools.iter().map(|t| json!({ "name": t.name, "description": t.description, "requires": required(t) })).collect()
+    /// Each tool, what it needs, and whether this runtime and mode can run it (HIP-1471's
+    /// "disable, don't fail": an unavailable tool says why; the rest of the listing still runs).
+    fn tools_view(m: &manifest::Manifest, mode: Mode) -> Vec<Value> {
+        m.mcp
+            .tools
+            .iter()
+            .map(|t| {
+                let need = required(t);
+                let off: Vec<String> = need.iter().filter_map(|p| manifest::unavailable(p, mode)).collect();
+                json!({ "name": t.name, "description": t.description, "requires": need, "available": off.is_empty(), "disabled": off })
+            })
+            .collect()
+    }
+
+    /// The listing's asks this runtime cannot honour in `mode`, with HIP-1471's reasons.
+    fn disabled(m: &manifest::Manifest, mode: Mode) -> Vec<String> {
+        m.permissions.iter().filter_map(|p| manifest::unavailable(p, mode)).collect()
     }
 
     fn discover(&self) -> Value {
@@ -257,7 +292,8 @@ impl Broker {
                     "digest": inst.digest, "publisher": v.manifest.publisher, "signedBy": v.key_id,
                     "permissions": v.manifest.permissions,
                     "secrets": v.manifest.mcp.secrets.iter().map(|x| &x.name).collect::<Vec<_>>(),
-                    "tools": Self::tools_view(&v.manifest),
+                    "disabled": Self::disabled(&v.manifest, self.mode()),
+                    "tools": Self::tools_view(&v.manifest, self.mode()),
                 }),
                 Err(r) => json!({ "listing": inst.name, "version": inst.version, "verified": false, "code": r.code, "reason": r.reason }),
             })
@@ -266,7 +302,9 @@ impl Broker {
     }
 
     /// One-click install: verify, check dependencies, copy exactly the verified bytes, register.
-    pub fn install(&self, dir: &std::path::Path) -> Value {
+    /// A listing name belongs to the publisher key that first installed it; only a person
+    /// (`by_person`, the CLI) may install an older version than the one active.
+    pub fn install(&self, dir: &std::path::Path, by_person: bool) -> Value {
         let trust = match self.trust() {
             Ok(t) => t,
             Err(e) => return err("install", "STATE", e.to_string()),
@@ -279,22 +317,38 @@ impl Broker {
                 return with_receipt(err("install", r.code, r.reason), &receipt);
             }
         };
-        let lock = match Lock::take(&self.paths) {
+        let lock = match self.begin("install") {
             Ok(l) => l,
-            Err(e) => return err("install", "STATE", e.to_string()),
+            Err(e) => return e,
         };
         let m = &verified.manifest;
+        let registry: Registry = load(&self.paths.registry()).unwrap_or_default();
+        if let Some(active) = registry.tools.iter().find(|i| i.name == m.name) {
+            let refuse = if active.key_id != verified.key_id || active.publisher != m.publisher {
+                Some(("NAME_TAKEN", format!("{} is installed from publisher {} (key {}); {} (key {}) may not replace it", m.name, active.publisher, active.key_id, m.publisher, verified.key_id)))
+            } else if !by_person && manifest::semver_cmp(&m.version, &active.version) == std::cmp::Ordering::Less {
+                Some(("DOWNGRADE", format!("{}@{} is older than the active {}; only a person rolls back: hanzo-mcp broker install <dir>", m.name, m.version, active.version)))
+            } else {
+                None
+            };
+            if let Some((code, why)) = refuse {
+                let receipt = self.record(&lock, "reject", &subject, &[], "denied", &format!("{code}: {why}"));
+                return with_receipt(err("install", code, why), &receipt);
+            }
+        }
         match self.place(&lock, &verified) {
             Ok((outcome, inst)) => {
                 let receipt = self.record(&lock, "install", &format!("{}@{}", inst.name, inst.version), &m.permissions, "ok", &format!("{outcome}; {}", inst.digest));
-                with_receipt(
+                Self::receipted(
+                    "install",
                     ok(
                         "install",
                         json!({ "listing": inst.name, "version": inst.version, "digest": inst.digest, "publisher": m.publisher, "signedBy": inst.key_id,
-                                "outcome": outcome, "permissions": m.permissions, "tools": Self::tools_view(m),
+                                "outcome": outcome, "permissions": m.permissions,
+                                "disabled": Self::disabled(m, self.mode()), "tools": Self::tools_view(m, self.mode()),
                                 "next": format!("Calls need a person's consent: broker action=request listing={} permissions=[...]", inst.name) }),
                     ),
-                    &receipt,
+                    receipt,
                 )
             }
             Err((code, why)) => {
@@ -356,6 +410,7 @@ impl Broker {
             version: v.manifest.version.clone(),
             digest: v.digest.clone(),
             manifest: v.manifest_digest.clone(),
+            publisher: v.manifest.publisher.clone(),
             key_id: v.key_id.clone(),
             installed_at: now(),
         };
@@ -377,7 +432,15 @@ impl Broker {
             return err("request", "INVALID_ARGS", format!("{bad:?} is not a permission (read:<app>, write:<app>, spend, sandbox, connector:<provider>, network:<host>)"));
         }
         let listing = s(p, "listing").map(str::to_string);
+        let ttl = match p.get("ttlSecs") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64().filter(|t| (1..=MAX_TTL).contains(t)) {
+                Some(t) => Some(t),
+                None => return err("request", "INVALID_ARGS", format!("ttlSecs is whole seconds from 1 to {MAX_TTL} (a year)")),
+            },
+        };
         let mut secrets_shown = Vec::new();
+        let mut release = None;
         match &listing {
             Some(name) => {
                 let registry: Registry = load(&self.paths.registry()).unwrap_or_default();
@@ -395,6 +458,7 @@ impl Broker {
                 if permissions.iter().any(|x| x == "sandbox") {
                     secrets_shown = v.manifest.mcp.secrets.iter().map(|x| x.name.clone()).collect();
                 }
+                release = Some(inst.manifest.clone());
             }
             None => {
                 if let Some(x) = permissions.iter().find(|x| !x.starts_with("connector:")) {
@@ -403,10 +467,9 @@ impl Broker {
             }
         }
         let reason = s(p, "reason").unwrap_or("").to_string();
-        let ttl = p.get("ttlSecs").and_then(Value::as_u64);
-        let lock = match Lock::take(&self.paths) {
+        let lock = match self.begin("request") {
             Ok(l) => l,
-            Err(e) => return err("request", "STATE", e.to_string()),
+            Err(e) => return e,
         };
         let mut consent: Consent = match load(&self.paths.consent()) {
             Ok(c) => c,
@@ -421,6 +484,7 @@ impl Broker {
             id: id.clone(),
             agent: self.agent.clone(),
             listing: listing.clone(),
+            release: release.clone(),
             permissions: permissions.clone(),
             secrets: secrets_shown.clone(),
             reason: hanzo_actions::redact::redact(&reason),
@@ -433,13 +497,14 @@ impl Broker {
             return err("request", "STATE", e.to_string());
         }
         let receipt = self.record(&lock, "request", &format!("{id} {}", listing.as_deref().unwrap_or("-")), &permissions, "ok", &reason);
-        with_receipt(
+        Self::receipted(
+            "request",
             ok(
                 "request",
                 json!({ "request": id, "status": "pending", "listing": listing, "permissions": permissions, "secrets": secrets_shown,
                         "next": format!("A person approves this in Hanzo Desktop, or with: hanzo-mcp broker approve {id}") }),
             ),
-            &receipt,
+            receipt,
         )
     }
 
@@ -447,8 +512,12 @@ impl Broker {
         consent.grants.iter().filter(|g| g.agent == self.agent && !expired(&g.expires_at)).cloned().collect()
     }
 
-    fn holds(&self, consent: &Consent, listing: Option<&str>, permission: &str) -> bool {
-        self.live_grants(consent).iter().any(|g| g.listing.as_deref() == listing && g.permission == permission)
+    /// Whether this agent holds `permission` on exactly this release of `listing` (both `None`
+    /// for a connector).
+    fn holds(&self, consent: &Consent, listing: Option<&str>, release: Option<&str>, permission: &str) -> bool {
+        self.live_grants(consent)
+            .iter()
+            .any(|g| g.listing.as_deref() == listing && g.release.as_deref() == release && g.permission == permission)
     }
 
     fn grants(&self) -> Value {
@@ -475,9 +544,9 @@ impl Broker {
         if permission.is_none() && request.is_none() {
             return err("revoke", "INVALID_ARGS", "revoke: permission (with listing, unless a connector) or request is required");
         }
-        let lock = match Lock::take(&self.paths) {
+        let lock = match self.begin("revoke") {
             Ok(l) => l,
-            Err(e) => return err("revoke", "STATE", e.to_string()),
+            Err(e) => return e,
         };
         let mut consent: Consent = match load(&self.paths.consent()) {
             Ok(c) => c,
@@ -529,19 +598,23 @@ impl Broker {
             return deny("UNKNOWN_TOOL", format!("{listing} declares no tool {name}"), &[]);
         };
         let needed = required(decl);
+        let mode = self.mode();
+        let off: Vec<String> = needed.iter().filter_map(|p| manifest::unavailable(p, mode)).collect();
+        if !off.is_empty() {
+            return deny("DISABLED", format!("{listing}/{name} is unavailable in this runtime and mode: {}", off.join(", ")), &needed);
+        }
         let consent: Consent = match load(&self.paths.consent()) {
             Ok(c) => c,
             Err(e) => return err("call", "STATE", e.to_string()),
         };
-        let missing: Vec<String> = needed.iter().filter(|n| !self.holds(&consent, Some(listing), n)).cloned().collect();
+        let missing: Vec<String> = needed.iter().filter(|n| !self.holds(&consent, Some(listing), Some(&inst.manifest), n)).cloned().collect();
         if !missing.is_empty() {
             return deny(
                 "PERMISSION_DENIED",
-                format!("agent {} has not been granted {} on {listing}; ask with broker action=request listing={listing} permissions={missing:?}", self.agent, missing.join(", ")),
+                format!("agent {} has not been granted {} on {listing}@{}; ask with broker action=request listing={listing} permissions={missing:?}", self.agent, missing.join(", "), inst.version),
                 &needed,
             );
         }
-        let mode = self.mode();
         let mut granted = Vec::new();
         for sec in &m.mcp.secrets {
             match secrets::resolve(&m.name, &sec.name, mode, self.cloud.api()).await {
@@ -559,8 +632,15 @@ impl Broker {
         let data = self.paths.tool_data(&inst.name);
         let manifest = m.clone();
         let tool_name = name.to_string();
+        let mut hide: Vec<std::path::PathBuf> = ["/tmp", "/var/tmp", "/dev/shm"].iter().map(std::path::PathBuf::from).collect();
+        hide.extend(dirs::home_dir());
+        hide.push(self.paths.root.clone());
+        // Checked again as late as it can be: what runs is what was verified and consented to.
+        if let Err(r) = self.reverify(inst, &trust) {
+            return deny(r.code, r.reason, &needed);
+        }
         let joined = tokio::task::spawn_blocking(move || {
-            let launch = sandbox::Launch { package: &package, data: &data, manifest: &manifest, secrets: granted, limit };
+            let launch = sandbox::Launch { package: &package, data: &data, manifest: &manifest, secrets: granted, limit, hide };
             sandbox::call(&launch, &tool_name, arguments)
         })
         .await;
@@ -707,6 +787,9 @@ impl Broker {
             Ok(x) => x,
             Err(e) => return e,
         };
+        if !self.holds(&load(&self.paths.consent()).unwrap_or_default(), None, None, &format!("connector:{provider}")) {
+            return err("reconnect", "PERMISSION_DENIED", format!("agent {} has not been granted connector:{provider}", self.agent));
+        }
         match self.get_connection(provider) {
             Some(c) if c.status == ConnectionStatus::Active => match self.refresh(&c).await {
                 Ok(rec) => ok("reconnect", Self::view(&rec)),
@@ -717,20 +800,29 @@ impl Broker {
         }
     }
 
-    /// Revokes a connection: locally at once, with every agent's `connector:<provider>` grant,
-    /// then upstream when the mode allows reaching the cloud.
+    /// An agent revokes a connection it was granted (one it was not granted is the person's).
     async fn disconnect(&self, p: &Value) -> Value {
         let provider = match self.provider("disconnect", p) {
-            Ok(x) => x,
+            Ok(x) => x.to_string(),
             Err(e) => return e,
         };
+        if !self.holds(&load(&self.paths.consent()).unwrap_or_default(), None, None, &format!("connector:{provider}")) {
+            return err("disconnect", "PERMISSION_DENIED", format!("agent {} has not been granted connector:{provider}; a person disconnects it with hanzo-mcp broker disconnect {provider}", self.agent));
+        }
+        self.disconnect_provider(&provider).await
+    }
+
+    /// Revokes a connection: locally at once, with every agent's `connector:<provider>` grant,
+    /// then upstream when the mode allows reaching the cloud. The person's CLI calls this directly.
+    pub async fn disconnect_provider(&self, provider: &str) -> Value {
         let Some(mut c) = self.get_connection(provider) else {
             return err("disconnect", "NOT_CONNECTED", format!("{provider} is not connected"));
         };
         let permission = format!("connector:{provider}");
         {
-            let Ok(lock) = Lock::take(&self.paths) else {
-                return err("disconnect", "STATE", "broker state is locked");
+            let lock = match self.begin("disconnect") {
+                Ok(l) => l,
+                Err(e) => return e,
             };
             c.status = ConnectionStatus::Revoked;
             c.flow = None;
@@ -781,7 +873,7 @@ impl Broker {
             return err("use", "INVALID_ARGS", "use: op (the provider action, e.g. create_issue) is required");
         };
         let consent: Consent = load(&self.paths.consent()).unwrap_or_default();
-        if !self.holds(&consent, None, &permission) {
+        if !self.holds(&consent, None, None, &permission) {
             return deny("PERMISSION_DENIED", format!("agent {} has not been granted {permission}", self.agent));
         }
         let mut c = match self.get_connection(provider) {
@@ -796,13 +888,17 @@ impl Broker {
             };
         }
         let body = json!({ "provider": provider, "action": op, "input": p.get("input").cloned().unwrap_or_else(|| json!({})) });
-        let mut answer = self.cloud.call("post_provider_by_provider_run", body.clone()).await;
+        let answer = self.cloud.call("post_provider_by_provider_run", body).await;
+        // A call the cloud refused as expired is never repeated here: `run` may have acted before
+        // it failed, and a write run twice is a second issue, a second email. The credential is
+        // refreshed and the agent is told to call again.
         if let Err(why) = &answer {
             if connections::says_expired(why) {
-                answer = match self.refresh(&c).await {
-                    Ok(_) => self.cloud.call("post_provider_by_provider_run", body).await,
-                    Err(again) => Err(format!("{why}; refresh failed: {again}")),
+                let (code, msg) = match self.refresh(&c).await {
+                    Ok(_) => ("EXPIRED_REFRESHED", format!("{provider}'s credential had lapsed and is refreshed; the call was not repeated, so call again: {why}")),
+                    Err(again) => ("EXPIRED", format!("{provider}'s credential lapsed and did not refresh: {why}; {again}")),
                 };
+                return deny(code, msg);
             }
         }
         match answer {
@@ -849,8 +945,12 @@ impl Broker {
 
     fn decide(&self, request: &str, yes: bool, ttl_override: Option<u64>) -> Value {
         let action = if yes { "approve" } else { "deny" };
-        let Ok(lock) = Lock::take(&self.paths) else {
-            return err(action, "STATE", "broker state is locked");
+        if ttl_override.is_some_and(|t| !(1..=MAX_TTL).contains(&t)) {
+            return err(action, "INVALID_ARGS", format!("--ttl-secs is whole seconds from 1 to {MAX_TTL} (a year)"));
+        }
+        let lock = match self.begin(action) {
+            Ok(l) => l,
+            Err(e) => return e,
         };
         let mut consent: Consent = match load(&self.paths.consent()) {
             Ok(c) => c,
@@ -862,18 +962,32 @@ impl Broker {
         if req.status != RequestStatus::Pending {
             return err(action, "ALREADY_DECIDED", format!("{request} is already {:?}", req.status).to_lowercase());
         }
+        // The person decides about the release that was asked about. If what is installed under
+        // the name has changed since, the request is about something no longer there.
+        if yes {
+            if let Some(release) = &req.release {
+                let registry: Registry = load(&self.paths.registry()).unwrap_or_default();
+                let current = registry.tools.iter().find(|i| Some(&i.name) == req.listing.as_ref()).map(|i| &i.manifest);
+                if current != Some(release) {
+                    return err(action, "STALE_REQUEST", format!("{request} asked about a release of {} that is no longer installed; the agent asks again", req.listing.as_deref().unwrap_or("?")));
+                }
+            }
+        }
         req.status = if yes { RequestStatus::Approved } else { RequestStatus::Denied };
         req.decided_at = Some(now());
         let req = req.clone();
         if yes {
             let ttl = ttl_override.or(req.ttl_secs);
-            let expires_at = ttl.map(|t| (chrono::Utc::now() + chrono::Duration::seconds(t as i64)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            let expires_at = ttl
+                .filter(|t| *t <= MAX_TTL)
+                .map(|t| (chrono::Utc::now() + chrono::Duration::seconds(t as i64)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
             for permission in &req.permissions {
                 consent.grants.retain(|g| !(g.agent == req.agent && g.listing == req.listing && &g.permission == permission));
                 consent.grants.push(Grant {
                     agent: req.agent.clone(),
                     listing: req.listing.clone(),
                     permission: permission.clone(),
+                    release: req.release.clone(),
                     granted_at: now(),
                     expires_at: expires_at.clone(),
                     request: req.id.clone(),
@@ -886,21 +1000,23 @@ impl Broker {
         let subject = format!("{request} {}", req.listing.as_deref().unwrap_or("-"));
         let receipt =
             audit::append(&self.paths, &lock, Event { kind: action, agent: &req.agent, subject: &subject, permissions: &req.permissions, outcome: "ok", reason: "decided by a person" }).ok();
-        with_receipt(
+        Self::receipted(
+            action,
             ok(action, json!({ "request": request, "agent": req.agent, "listing": req.listing, "permissions": req.permissions, "secrets": req.secrets, "status": format!("{action}d") })),
-            &receipt,
+            receipt,
         )
     }
 
     pub fn set_mode(&self, mode: Mode) -> Value {
-        let Ok(lock) = Lock::take(&self.paths) else {
-            return err("mode", "STATE", "broker state is locked");
+        let lock = match self.begin("mode") {
+            Ok(l) => l,
+            Err(e) => return e,
         };
         if let Err(e) = save(&self.paths.policy(), &Policy { mode }) {
             return err("mode", "STATE", e.to_string());
         }
         let receipt = audit::append(&self.paths, &lock, Event { kind: "mode", agent: "person", subject: mode.as_str(), permissions: &[], outcome: "ok", reason: "" }).ok();
-        with_receipt(ok("mode", json!({ "mode": mode.as_str() })), &receipt)
+        Self::receipted("mode", ok("mode", json!({ "mode": mode.as_str() })), receipt)
     }
 
     pub fn add_trust(&self, id: &str, public_b64: &str, name: Option<&str>) -> Value {
@@ -909,8 +1025,9 @@ impl Broker {
         if key.len() != 32 || id.is_empty() || id.len() > 128 {
             return err("trust", "INVALID_ARGS", "trust: an id and a base64 32-byte ed25519 public key");
         }
-        let Ok(lock) = Lock::take(&self.paths) else {
-            return err("trust", "STATE", "broker state is locked");
+        let lock = match self.begin("trust") {
+            Ok(l) => l,
+            Err(e) => return e,
         };
         let mut t = match self.trust() {
             Ok(t) => t,
@@ -922,6 +1039,79 @@ impl Broker {
             return err("trust", "STATE", e.to_string());
         }
         let receipt = audit::append(&self.paths, &lock, Event { kind: "trust", agent: "person", subject: id, permissions: &[], outcome: "ok", reason: "" }).ok();
-        with_receipt(ok("trust", json!({ "trusted": id })), &receipt)
+        Self::receipted("trust", ok("trust", json!({ "trusted": id })), receipt)
+    }
+
+    /// Stops trusting a publisher key. Listings it signed stop verifying, so none of them runs.
+    pub fn untrust(&self, id: &str) -> Value {
+        let lock = match self.begin("untrust") {
+            Ok(l) => l,
+            Err(e) => return e,
+        };
+        let mut t = match self.trust() {
+            Ok(t) => t,
+            Err(e) => return err("untrust", "STATE", e.to_string()),
+        };
+        let before = t.keys.len();
+        t.keys.retain(|k| k.id != id);
+        if t.keys.len() == before {
+            return err("untrust", "UNKNOWN_KEY", format!("{id} is not trusted"));
+        }
+        if let Err(e) = save(&self.paths.trust(), &t) {
+            return err("untrust", "STATE", e.to_string());
+        }
+        let receipt = audit::append(&self.paths, &lock, Event { kind: "untrust", agent: "person", subject: id, permissions: &[], outcome: "ok", reason: "" }).ok();
+        Self::receipted("untrust", ok("untrust", json!({ "untrusted": id })), receipt)
+    }
+
+    /// Takes back a grant from an agent: one permission on a listing (or a connector), or all of
+    /// that agent's grants with `permission` `None`.
+    pub fn take_back(&self, agent: &str, listing: Option<&str>, permission: Option<&str>) -> Value {
+        let lock = match self.begin("revoke") {
+            Ok(l) => l,
+            Err(e) => return e,
+        };
+        let mut consent: Consent = match load(&self.paths.consent()) {
+            Ok(c) => c,
+            Err(e) => return err("revoke", "STATE", e.to_string()),
+        };
+        let mut dropped = Vec::new();
+        consent.grants.retain(|g| {
+            let hit = g.agent == agent && (permission.is_none() || (Some(g.permission.as_str()) == permission && g.listing.as_deref() == listing));
+            if hit {
+                dropped.push(g.permission.clone());
+            }
+            !hit
+        });
+        if let Err(e) = save(&self.paths.consent(), &consent) {
+            return err("revoke", "STATE", e.to_string());
+        }
+        let receipt = audit::append(&self.paths, &lock, Event { kind: "revoke", agent, subject: listing.unwrap_or("-"), permissions: &dropped, outcome: "ok", reason: "revoked by a person" }).ok();
+        Self::receipted("revoke", ok("revoke", json!({ "agent": agent, "revoked": dropped })), receipt)
+    }
+
+    /// Removes an installed listing: its registry entry, every grant on it, its package files and
+    /// its data directory.
+    pub fn uninstall(&self, listing: &str) -> Value {
+        let lock = match self.begin("uninstall") {
+            Ok(l) => l,
+            Err(e) => return e,
+        };
+        let mut registry: Registry = match load(&self.paths.registry()) {
+            Ok(r) => r,
+            Err(e) => return err("uninstall", "STATE", e.to_string()),
+        };
+        if !registry.tools.iter().any(|i| i.name == listing) || !manifest::id_ok(listing) {
+            return err("uninstall", "NOT_INSTALLED", format!("{listing} is not installed"));
+        }
+        registry.tools.retain(|i| i.name != listing);
+        let mut consent: Consent = load(&self.paths.consent()).unwrap_or_default();
+        consent.grants.retain(|g| g.listing.as_deref() != Some(listing));
+        if let Err(e) = save(&self.paths.registry(), &registry).and_then(|_| save(&self.paths.consent(), &consent)) {
+            return err("uninstall", "STATE", e.to_string());
+        }
+        let removed = std::fs::remove_dir_all(self.paths.tools().join(listing)).is_ok();
+        let receipt = audit::append(&self.paths, &lock, Event { kind: "uninstall", agent: "person", subject: listing, permissions: &[], outcome: "ok", reason: "" }).ok();
+        Self::receipted("uninstall", ok("uninstall", json!({ "listing": listing, "filesRemoved": removed })), receipt)
     }
 }

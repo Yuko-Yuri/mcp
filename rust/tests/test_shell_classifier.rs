@@ -219,6 +219,13 @@ fn an_agent_cannot_run_the_brokers_consent_commands() {
         "target/release/hanzo-mcp broker trust acme AAAA",
         "sh -c './target/debug/hanzo-mcp broker approve req_0a1b2c3d4e5f'",
         "./bin/hanzo mcp broker mode cloud",
+        // The verb in any case, and the person's other commands (red review finding 4).
+        "hanzo-mcp broker Approve req_0a1b2c3d4e5f",
+        "hanzo-mcp broker APPROVE req_0a1b2c3d4e5f",
+        "hanzo-mcp broker revoke writer",
+        "hanzo-mcp broker untrust acme",
+        "hanzo-mcp broker uninstall notes",
+        "hanzo-mcp broker disconnect github",
     ] {
         let v = sh.classify(deny, None);
         assert_eq!(v.risk, Risk::Deny, "{deny}: {:?}", v.reasons);

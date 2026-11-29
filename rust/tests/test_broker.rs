@@ -8,193 +8,16 @@
 //! `POST /v1/mcp` as the fleet does. Both are real processes or sockets: nothing in the broker
 //! is replaced for the test.
 
-use base64::Engine;
-use ring::signature::KeyPair;
+mod broker_support;
+
+use broker_support::*;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
-use hanzo_mcp::broker::manifest::{canonical, files_hash, sha256_hex};
-use hanzo_mcp::broker::state::{Mode, Paths};
+use hanzo_mcp::broker::manifest::sha256_hex;
+use hanzo_mcp::broker::state::Mode;
 use hanzo_mcp::broker::{audit, Broker};
-
-/// A credential-shaped secret in this process's environment, which no tool may inherit.
-const PARENT_SECRET: &str = "sk-parentsecretvalue0123456789abcd";
-/// What the fake keychain holds at `local/notes/NOTES_TOKEN@prod` (HIP-0136).
-const KEYCHAIN_SECRET: &str = "notes-keychain-value-7f3a9c";
-
-static HOME: OnceLock<PathBuf> = OnceLock::new();
-
-/// Process-wide environment, set once before any test reads it: a fake `secret-tool` first on
-/// PATH (the OS keychain reader this platform uses), a parent credential that must not leak,
-/// a home for the fs guard, and an unreachable cloud for the router.
-fn setup() -> &'static Path {
-    HOME.get_or_init(|| {
-        let base = std::env::temp_dir().join(format!("hanzo-broker-env-{}", std::process::id()));
-        let bin = base.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let fake = bin.join("secret-tool");
-        std::fs::write(
-            &fake,
-            format!("#!/bin/sh\n[ \"$1 $2 $3 $4 $5\" = \"lookup service hanzo account local/notes/NOTES_TOKEN@prod\" ] && printf '%s' '{KEYCHAIN_SECRET}' && exit 0\nexit 1\n"),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-        let home = base.join("hanzo-home");
-        std::fs::create_dir_all(home.join("broker")).unwrap();
-        std::env::set_var("PATH", path);
-        std::env::set_var("HANZO_API_KEY", PARENT_SECRET);
-        std::env::set_var("HANZO_HOME", &home);
-        std::env::set_var("HANZO_API_URL", "http://127.0.0.1:9");
-        std::env::remove_var("HANZO_ORG");
-        std::env::remove_var("HANZO_ENV");
-        home
-    })
-}
-
-fn has_python() -> bool {
-    which::which("python3").is_ok()
-}
-
-// -- signing -----------------------------------------------------------------
-
-struct Signer {
-    id: String,
-    pair: ring::signature::Ed25519KeyPair,
-}
-
-impl Signer {
-    fn new(id: &str) -> Self {
-        let rng = ring::rand::SystemRandom::new();
-        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        Self { id: id.into(), pair: ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap() }
-    }
-    fn public_b64(&self) -> String {
-        base64::engine::general_purpose::STANDARD.encode(self.pair.public_key().as_ref())
-    }
-    fn sign(&self, manifest: &Value) -> Value {
-        let sig = self.pair.sign(canonical(manifest).as_bytes());
-        json!({ "keyId": self.id, "alg": "ed25519", "sig": base64::engine::general_purpose::STANDARD.encode(sig.as_ref()) })
-    }
-}
-
-/// The MCP server every package here runs: `probe` reports what the sandbox gave it.
-const SERVER: &str = r#"
-import json, os, socket, sys
-def reply(i, result): sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": i, "result": result}) + "\n"); sys.stdout.flush()
-for line in sys.stdin:
-    msg = json.loads(line)
-    m, i = msg.get("method"), msg.get("id")
-    if m == "initialize":
-        reply(i, {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "probe", "version": "1"}})
-    elif m == "tools/call":
-        args = msg["params"].get("arguments", {})
-        try:
-            s = socket.create_connection(("1.1.1.1", 53), timeout=2); s.close(); net = "reachable"
-        except OSError as e:
-            net = "blocked: " + str(e)
-        report = {
-            "args": args, "net": net, "home": os.environ.get("HOME"), "cwd": os.getcwd(),
-            "envNames": sorted(os.environ.keys()),
-            "secret": os.environ.get("NOTES_TOKEN"),
-            "leak": "my key is ghp_abcdefghijklmnopqrstuvwxyz0123",
-        }
-        reply(i, {"content": [{"type": "text", "text": json.dumps(report)}]})
-"#;
-
-/// A package directory: `server.py`, and a HIP-1335 listing manifest with `top` merged over its
-/// top level and `mcp` over its `mcp` block, signed by `signer`.
-fn package(root: &Path, dir_name: &str, signer: &Signer, top: Value, mcp: Value) -> PathBuf {
-    let dir = root.join(dir_name);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("server.py"), SERVER).unwrap();
-    let mut files = BTreeMap::new();
-    files.insert("server.py".to_string(), format!("sha256:{}", sha256_hex(SERVER.as_bytes())));
-    let mut manifest = json!({
-        "kind": "plugin",
-        "name": "notes",
-        "version": "1.0.0",
-        "title": "Acme Notes",
-        "summary": "Search the notes on this machine.",
-        "publisher": "acme",
-        "permissions": ["sandbox", "read:notes"],
-        "artifact": { "hash": files_hash(&files), "size": SERVER.len(), "files": files },
-        "mcp": {
-            "command": "python3",
-            "args": ["server.py"],
-            "requires": [{ "program": "python3" }],
-            "tools": [{ "name": "probe", "description": "report the sandbox", "permissions": ["read:notes"] }],
-        },
-    });
-    fn merge(into: &mut Value, from: Value) {
-        if let (Value::Object(m), Value::Object(e)) = (into, from) {
-            for (k, v) in e {
-                m.insert(k, v);
-            }
-        }
-    }
-    merge(&mut manifest, top);
-    merge(&mut manifest["mcp"], mcp);
-    write_signed(&dir, &manifest, signer);
-    dir
-}
-
-fn write_signed(dir: &Path, manifest: &Value, signer: &Signer) {
-    std::fs::write(dir.join("hanzo-listing.json"), serde_json::to_vec_pretty(manifest).unwrap()).unwrap();
-    std::fs::write(dir.join("hanzo-listing.sig"), serde_json::to_vec(&signer.sign(manifest)).unwrap()).unwrap();
-}
-
-struct World {
-    _tmp: tempfile::TempDir,
-    root: PathBuf,
-    signer: Signer,
-    person: Broker,
-    agent: Broker,
-}
-
-/// A fresh broker home with `signer` trusted by a person, and the agent `writer` beside them.
-fn world(mode: Mode, cloud: &str) -> World {
-    setup();
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().to_path_buf();
-    let home = Paths::at(root.join("home"));
-    let signer = Signer::new("acme-2026");
-    let person = Broker::at(home.clone(), "person", cloud);
-    assert_eq!(person.add_trust(&signer.id, &signer.public_b64(), Some("Acme")).get("ok"), Some(&json!(true)));
-    person.set_mode(mode);
-    let agent = Broker::at(home, "writer", cloud);
-    World { _tmp: tmp, root, signer, person, agent }
-}
-
-fn code(v: &Value) -> &str {
-    v.pointer("/error/code").and_then(Value::as_str).unwrap_or("")
-}
-
-fn report(call: &Value) -> Value {
-    let text = call.pointer("/data/result/content/0/text").and_then(Value::as_str).unwrap_or_else(|| panic!("no result: {call}"));
-    serde_json::from_str(text).unwrap()
-}
-
-/// The agent asks, a person approves; the request as the agent saw it.
-async fn grant(w: &World, listing: Option<&str>, permissions: &[&str], ttl: Option<u64>) -> Value {
-    let asked = w.agent.execute("request", &json!({ "listing": listing, "permissions": permissions, "reason": "test" })).await;
-    let id = asked.pointer("/data/request").and_then(Value::as_str).unwrap_or_else(|| panic!("{asked}")).to_string();
-    let approved = w.person.approve(&id, ttl);
-    assert_eq!(approved.get("ok"), Some(&json!(true)), "{approved}");
-    asked
-}
-
-const PROBE: &[&str] = &["sandbox", "read:notes"];
-
-fn probe() -> Value {
-    json!({ "listing": "notes", "name": "probe" })
-}
 
 // -- local tools ---------------------------------------------------------------
 
@@ -227,8 +50,9 @@ async fn one_click_install_runs_offline_with_nothing_inherited() {
     }
     let names: Vec<&str> = r["envNames"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(!names.contains(&"HANZO_API_KEY"), "the tool inherited the parent's credential: {names:?}");
-    assert!(names.iter().all(|n| ["PATH", "HOME", "TMPDIR", "LANG", "PWD", "LC_CTYPE", "SHLVL", "_"].contains(n)), "unexpected env: {names:?}");
-    assert_eq!(r["home"].as_str(), w.agent.paths.tool_data("notes").to_str());
+    assert!(names.iter().all(|n| ["PATH", "HOME", "TMPDIR", "LANG", "PYTHONDONTWRITEBYTECODE", "PWD", "OLDPWD", "LC_CTYPE", "SHLVL", "_"].contains(n)), "unexpected env: {names:?}");
+    let data = w.agent.paths.tool_data("notes");
+    assert_eq!(r["home"].as_str(), Some(if cfg!(target_os = "linux") { "/run/hanzo/data" } else { data.to_str().unwrap() }));
     assert!(call.pointer("/data/receipt/seq").is_some());
 
     let text = call.to_string();
@@ -258,6 +82,14 @@ async fn malicious_packages_are_rejected_before_anything_is_copied() {
             }),
         ),
         ("BAD_SIGNATURE", Box::new(|d: &Path| std::fs::write(d.join("hanzo-listing.sig"), "{}").unwrap())),
+        (
+            // HIP-1471 section 3: a repeated member is an error, never "last one wins".
+            "INVALID_MANIFEST",
+            Box::new(|d: &Path| {
+                let text = std::fs::read_to_string(d.join("hanzo-listing.json")).unwrap();
+                std::fs::write(d.join("hanzo-listing.json"), text.replacen("{", "{\"name\": \"other\",", 1)).unwrap();
+            }),
+        ),
     ];
     let spoiled_n = spoiled.len();
     for (i, (want, spoil)) in spoiled.into_iter().enumerate() {
@@ -289,9 +121,7 @@ async fn malicious_packages_are_rejected_before_anything_is_copied() {
         ("INVALID_MANIFEST", json!({ "permissions": ["read:notes"] }), json!({})),
         ("INVALID_MANIFEST", json!({ "permissions": ["sandbox", "tool:notes:read"] }), json!({})),
         ("INVALID_MANIFEST", json!({}), json!({ "tools": [{ "name": "probe", "permissions": ["write:notes"] }] })),
-        ("NETWORK_UNSUPPORTED", json!({ "permissions": ["sandbox", "read:notes", "network:api.example.com"] }), json!({})),
-        ("PERMISSION_UNSUPPORTED", json!({ "permissions": ["sandbox", "read:notes", "connector:github"] }), json!({})),
-        ("PERMISSION_UNSUPPORTED", json!({ "permissions": ["sandbox", "read:notes", "spend"] }), json!({})),
+        ("INVALID_MANIFEST", json!({ "artifact": { "hash": files_hash_of_server(), "size": 1.0, "files": { "server.py": server } } }), json!({})),
         ("MISSING_DEPENDENCY", json!({}), json!({ "requires": [{ "program": "python3" }, dep] })),
     ];
     let signed_n = signed_bad.len();
@@ -401,6 +231,10 @@ async fn a_declared_secret_reaches_only_the_tool_never_the_agent_or_the_log() {
     // A required secret that is not set blocks this listing's calls, and says where it belongs.
     let next = package(&w.root, "pkg2", &w.signer, json!({ "version": "1.1.0" }), json!({ "secrets": [{ "name": "NOTES_MISSING", "required": true }] }));
     assert_eq!(w.agent.execute("install", &json!({ "path": next })).await.get("ok"), Some(&json!(true)));
+    // A new release is a new consent: the grant on 1.0.0 does not carry to 1.1.0.
+    assert_eq!(code(&w.agent.execute("call", &probe()).await), "PERMISSION_DENIED");
+    let asked = grant(&w, Some("notes"), PROBE, None).await;
+    assert_eq!(asked.pointer("/data/secrets"), Some(&json!(["NOTES_MISSING"])));
     let blocked = w.agent.execute("call", &probe()).await;
     assert_eq!(code(&blocked), "SECRET_UNAVAILABLE", "{blocked}");
     assert!(blocked.to_string().contains("local/notes/NOTES_MISSING@prod"), "{blocked}");
@@ -422,81 +256,6 @@ async fn the_audit_chain_shows_where_it_was_edited() {
 }
 
 // -- connections ---------------------------------------------------------------
-
-#[derive(Default)]
-struct Cloud {
-    calls: Vec<(String, Value)>,
-    /// What the poll answers the connector's expiry is.
-    expires_at: String,
-    /// The next `run` answers that the credential expired.
-    run_expired_once: bool,
-}
-
-/// A local stand-in for `POST /v1/mcp` with the provider operations' real shapes.
-async fn cloud(state: Arc<Mutex<Cloud>>) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
-            let state = state.clone();
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 8192];
-                let body = loop {
-                    let n = sock.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf).to_string();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let len = text[..end]
-                            .lines()
-                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
-                            .unwrap_or(0);
-                        if buf.len() >= end + 4 + len {
-                            break buf[end + 4..end + 4 + len].to_vec();
-                        }
-                    }
-                };
-                let req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-                let op = req.pointer("/params/arguments/op").and_then(Value::as_str).unwrap_or("").to_string();
-                let input = req.pointer("/params/arguments/input").cloned().unwrap_or(json!({}));
-                let answer = {
-                    let mut st = state.lock().unwrap();
-                    st.calls.push((op.clone(), input.clone()));
-                    let connector = |exp: &str| json!({ "id": "github:default", "provider": "github", "label": "default", "account": "me@acme.com", "expiresAt": exp, "scopes": ["repo"] });
-                    match op.as_str() {
-                        "post_connection_by_provider_device" => Ok(json!({ "flow": "g_7f2c", "userCode": "WDJB-MJHT", "verifyUrl": "https://github.com/login/device", "interval": 5, "expiresAt": "2099-01-01T00:00:00Z" })),
-                        "post_connection_by_provider_device_by_flow_poll" => Ok(json!({ "status": "connected", "connector": connector(&st.expires_at) })),
-                        "post_connection_by_id_refresh" => Ok(json!({ "refreshed": true, "connector": connector("2099-01-01T00:00:00Z") })),
-                        "delete_connection_by_id" => Ok(json!({ "disconnected": true })),
-                        "post_provider_by_provider_run" if st.run_expired_once => {
-                            st.run_expired_once = false;
-                            Err("401: token expired")
-                        }
-                        "post_provider_by_provider_run" => Ok(json!({ "ok": true, "output": { "issue": 42 } })),
-                        _ => Err("unknown op"),
-                    }
-                };
-                let rpc = match answer {
-                    Ok(v) => json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": v.to_string() }] } }),
-                    Err(e) => json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": true, "content": [{ "type": "text", "text": e }] } }),
-                };
-                let out = rpc.to_string();
-                let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}", out.len());
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-    url
-}
-
-fn ops(state: &Arc<Mutex<Cloud>>) -> Vec<String> {
-    state.lock().unwrap().calls.iter().map(|(o, _)| o.clone()).collect()
-}
 
 #[tokio::test]
 async fn local_and_sovereign_modes_disable_connections_and_send_nothing() {
@@ -541,12 +300,14 @@ async fn a_connection_is_consented_used_recovered_when_expired_and_dead_once_rev
     assert!(refresh < run, "{seen:?}");
     assert_eq!(state.lock().unwrap().calls[run].1, json!({ "provider": "github", "action": "create_issue", "input": { "title": "t" } }));
 
-    // The cloud answers that the credential lapsed: refreshed and retried once.
+    // The cloud answers that the credential lapsed: refreshed, and the call is NOT repeated (it
+    // may have acted before failing; a write run twice is a second issue). The agent calls again.
     state.lock().unwrap().run_expired_once = true;
     let before = ops(&state).len();
     let used = w.agent.execute("use", &use_it).await;
-    assert_eq!(used.get("ok"), Some(&json!(true)), "{used}");
-    assert_eq!(&ops(&state)[before..], ["post_provider_by_provider_run", "post_connection_by_id_refresh", "post_provider_by_provider_run"]);
+    assert_eq!(code(&used), "EXPIRED_REFRESHED", "{used}");
+    assert_eq!(&ops(&state)[before..], ["post_provider_by_provider_run", "post_connection_by_id_refresh"]);
+    assert_eq!(w.agent.execute("use", &use_it).await.get("ok"), Some(&json!(true)));
 
     let revoked = w.agent.execute("disconnect", &json!({ "provider": "github" })).await;
     assert_eq!(revoked.pointer("/data/status"), Some(&json!("revoked")), "{revoked}");

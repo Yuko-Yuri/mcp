@@ -6,9 +6,10 @@
 //!   package read-only at `/run/hanzo/pkg`; its own data directory at `/run/hanzo/data`, which
 //!   is its `HOME`, `TMPDIR` and working directory; and empty filesystems laid over the
 //!   person's home, the broker's root (consent, trust, other tools, the audit trail), `/tmp`,
-//!   `/var/tmp`, `/dev/shm` and the rest of `/run` (session bus, keyring, sockets). A tool cannot
-//!   read or write the broker's state, another listing's files, the person's dotfiles or a
-//!   socket in those places;
+//!   `/var/tmp`, `/dev/shm`, `/home`, `/root`, `/mnt`, `/media`, `/srv`, `/opt` and the rest of
+//!   `/run` (session bus, keyring, sockets). Then a second, unmapped user namespace, so the
+//!   kernel locks that layout: the tool cannot unmount a cover or remount its package
+//!   read-write;
 //! - on macOS, `sandbox-exec` with network denied, reads and writes of the broker's root and
 //!   the home denied, and its package and data directory allowed back (built, not yet run on a
 //!   Mac);
@@ -51,9 +52,12 @@ fn fail(code: &'static str, reason: impl Into<String>) -> Failure {
     Failure { code, reason: reason.into() }
 }
 
-/// Lays the mounts out inside the new namespaces, then runs the tool. Paths arrive as
-/// arguments, never in the script text: `$1` the package, `$2` the data directory, then the
-/// directories to hide up to `--`, then the tool's argv.
+/// Lays the mounts out inside the new namespaces, then runs the tool in a further user and
+/// mount namespace with no id mapping. That last step is what makes the layout hold: mounts a
+/// less privileged namespace inherits are locked by the kernel, so the tool (which is root only
+/// in the namespace that made them) cannot unmount a cover or remount its package read-write.
+/// Paths arrive as arguments, never in the script text: `$1` the package, `$2` the data
+/// directory, then the directories to hide up to `--`, then the tool's argv.
 const STAGE: &str = r#"set -eu
 pkg=$1; data=$2; shift 2
 mount -t tmpfs -o mode=0755 tmpfs /run
@@ -67,7 +71,7 @@ while [ "$1" != "--" ]; do
 done
 shift
 cd /run/hanzo/data
-exec "$@"
+exec unshare --user --mount -- "$@"
 "#;
 
 /// Inside the sandbox, where the package and the data directory are.

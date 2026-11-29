@@ -92,7 +92,10 @@ started with its own id.
 - Signature by a trusted key, every file listed with its sha256, nothing unlisted, no symlinks,
   no path that climbs out, no credential-shaped string anywhere, HIP-1335 vocabulary only, a
   `sandbox` ask (it runs code), dependencies present.
-- A listing name belongs to the publisher and key that first installed it (`NAME_TAKEN`).
+- A listing name belongs to the publisher and key that first installed it (`NAME_TAKEN`), and
+  stays theirs after an uninstall: its secrets live under that name (HIP-0136), and another
+  publisher must never inherit them. A trusted key can still claim a name nobody has installed
+  yet; trust a key only for publishers you mean.
 - A version is immutable: another manifest or other files under an installed version is
   `VERSION_CONFLICT`.
 - An agent cannot install an older version than the active one (`DOWNGRADE`); a person can.
@@ -113,16 +116,22 @@ started with its own id.
    cannot sandbox; never run with less).
 
 The answer is scrubbed of the secrets it was given and of anything credential-shaped, and a
-receipt is written. Nothing that changes state happens unless its receipt can be written
-(`AUDIT_UNAVAILABLE`).
+receipt is written. Nothing that changes state, runs a tool or acts on an outside account starts
+unless the audit trail can take a receipt (`AUDIT_UNAVAILABLE`). A crash between writing a
+receipt and writing `audit.head` makes the next check report the head as out of step.
 
 ## The sandbox
 
-Linux: `unshare --user --map-current-user --net --mount`. Inside, there is no network. The
-package is read-only at `/run/hanzo/pkg`, and the listing's own data directory is at
+Linux: `unshare --user --map-current-user --net --mount`, which lays out the mounts, then a
+second, unmapped user and mount namespace, in which the tool runs. Inside, there is no network.
+The package is read-only at `/run/hanzo/pkg`, and the listing's own data directory is at
 `/run/hanzo/data` (its `HOME`, `TMPDIR` and working directory). Empty filesystems cover the
-person's home, the broker's root (consent, trust, other tools, the audit trail), `/tmp`,
-`/var/tmp`, `/dev/shm` and the rest of `/run` (session bus, keyring, sockets). The environment
+person's home, the broker's root (consent, trust, other tools, the audit trail), `/home`,
+`/root`, `/tmp`, `/var/tmp`, `/dev/shm`, `/mnt`, `/media`, `/srv`, `/opt` and the rest of
+`/run` (session bus, keyring, sockets). Because the tool runs in a less privileged namespace
+than the one that made those mounts, the kernel locks them: it cannot unmount a cover or
+remount its package read-write (tested: `umount`, `mount -o remount,rw` both refused).
+`/proc/self/mountinfo` still names the real paths behind the mounts, which are hidden. The environment
 is built from nothing: a system `PATH` plus the required program's directory, `HOME`,
 `TMPDIR`, `LANG`, `PYTHONDONTWRITEBYTECODE`, the manifest's non-secret `env`, and the
 declared secrets.
@@ -138,7 +147,7 @@ Windows: no sandbox yet, so local tools refuse to run.
 |---|---|---|---|
 | `local` (the default until a person chooses) | sandboxed; `network:` tools disabled (`egress-closed`) | off (`DISABLED_IN_MODE`) | device keychain |
 | `hybrid` | sandboxed; `network:` tools disabled (`egress-unsupported`) | through Hanzo Cloud, per grant | device keychain |
-| `sovereign` | as hybrid | off: Hanzo Cloud's broker is a Hanzo-hosted dependency | the operator's KMS only (`HANZO_KMS_URL`, never `*.hanzo.ai`) |
+| `sovereign` | as hybrid | off: Hanzo Cloud's broker is a Hanzo-hosted dependency | the operator's KMS: refused unless `HANZO_KMS_URL` names a host outside `hanzo.ai`. The lookup goes through the same `kms_get_secret` as `vault`, which tries the `hanzo kms` CLI first; where that CLI points is its own configuration and is not checked here |
 | `cloud` | as hybrid | through Hanzo Cloud, per grant | KMS |
 
 ## Connections
@@ -195,8 +204,11 @@ offline install needs three more things. Proposed, not yet accepted:
   disabled. Holding a process to one host is HIP-0143's egress boundary. `spend` and
   `connector:<provider>` are disabled for local plugins likewise: nothing from the market
   receives the installer's balance or connection.
-- **System directories stay readable** to a sandboxed tool (`/usr`, `/etc`); a program needs
-  them. The microVM is what removes those too.
+- **System directories stay readable** to a sandboxed tool (`/usr`, `/etc`, `/var`); a
+  program needs them. A tool runs as an unmapped user, so it can write only where everyone can.
+  The microVM is what removes the rest.
+- **Scrubbing** replaces granted secret values (4 characters or more) and credential shapes in
+  string values. It does not rewrite object keys or encoded forms (base64 of a secret).
 - **Two connection paths exist.** The existing `connectors` tool reads KMS-sealed tokens and
   calls vendor APIs directly. This broker never handles a token. Which one stays is a decision,
   not made here.

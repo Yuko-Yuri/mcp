@@ -29,6 +29,8 @@ blake3 = "1.5"
 ring = "0.17"
 # NFC checks for RFC 8785 canonical JSON as HIP-1471 section 3 restricts it (already in the tree).
 unicode-normalization = "0.1"
+# HIP-1471 secret-shapes.json is written with lookaround, which the regex crate does not read.
+fancy-regex = "0.14"
 getrandom = "0.2"
 constant_time_eq = "0.3"
 

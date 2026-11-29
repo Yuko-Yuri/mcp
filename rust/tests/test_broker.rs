@@ -109,8 +109,8 @@ async fn malicious_packages_are_rejected_before_anything_is_copied() {
     let dep = json!({ "listing": "missing", "version": "1.0.0", "digest": zero });
     let signed_bad = [
         ("RAW_SECRET", json!({}), json!({ "env": { "API_TOKEN": "x" } })),
-        ("RAW_SECRET", json!({}), json!({ "env": { "GREETING": "Bearer abcdefghijklmnopqrstuvwxyz" } })),
-        ("RAW_SECRET", json!({ "summary": "Uses ghp_abcdefghijklmnopqrstuvwxyz0123 for you." }), json!({})),
+        ("RAW_SECRET", json!({}), json!({ "env": { "GREETING": "AKIAIOSFODNN7EXAMPLE" } })),
+        ("RAW_SECRET", json!({ "summary": "Uses ghp_abcdefghijklmnopqrstuvwxyz0123456789 for you." }), json!({})),
         ("INVALID_MANIFEST", json!({}), json!({ "env": { "LD_PRELOAD": "/tmp/evil.so" } })),
         ("INVALID_MANIFEST", json!({}), json!({ "command": "/bin/sh", "args": ["-c", "id"] })),
         ("INVALID_MANIFEST", json!({ "artifact": { "hash": zero, "size": 1, "files": { "../escape.py": zero } } }), json!({})),
@@ -197,9 +197,10 @@ async fn permission_is_denied_until_a_person_grants_it_and_after_it_is_revoked_o
     assert_eq!(dropped.pointer("/data/revoked"), Some(&json!(["read:notes"])), "{dropped}");
     assert_eq!(code(&w.agent.execute("call", &probe()).await), "PERMISSION_DENIED");
 
-    grant(&w, Some("notes"), PROBE, Some(1)).await;
+    // Expiry is kept to the second, so a 2 s grant lasts at least 1 s.
+    grant(&w, Some("notes"), PROBE, Some(2)).await;
     assert_eq!(w.agent.execute("call", &probe()).await.get("ok"), Some(&json!(true)));
-    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
     assert_eq!(code(&w.agent.execute("call", &probe()).await), "PERMISSION_DENIED", "an expired grant still worked");
 
     // Asking more than the listing asks, or outside the vocabulary, is refused before a person sees it.
@@ -218,7 +219,7 @@ async fn a_declared_secret_reaches_only_the_tool_never_the_agent_or_the_log() {
     assert_eq!(w.agent.execute("install", &json!({ "path": pkg })).await.get("ok"), Some(&json!(true)));
 
     let asked = grant(&w, Some("notes"), PROBE, None).await;
-    assert_eq!(asked.pointer("/data/secrets"), Some(&json!(["NOTES_TOKEN"])), "the person is shown the secrets a sandbox grant releases");
+    assert_eq!(asked.pointer("/data/secrets"), Some(&json!(["NOTES_TOKEN (from acme, signed acme-2026)"])), "the person is shown the secrets a sandbox grant releases");
     let call = w.agent.execute("call", &probe()).await;
     assert_eq!(call.get("ok"), Some(&json!(true)), "{call}");
     let r = report(&call);
@@ -234,7 +235,7 @@ async fn a_declared_secret_reaches_only_the_tool_never_the_agent_or_the_log() {
     // A new release is a new consent: the grant on 1.0.0 does not carry to 1.1.0.
     assert_eq!(code(&w.agent.execute("call", &probe()).await), "PERMISSION_DENIED");
     let asked = grant(&w, Some("notes"), PROBE, None).await;
-    assert_eq!(asked.pointer("/data/secrets"), Some(&json!(["NOTES_MISSING"])));
+    assert_eq!(asked.pointer("/data/secrets"), Some(&json!(["NOTES_MISSING (from acme, signed acme-2026)"])));
     let blocked = w.agent.execute("call", &probe()).await;
     assert_eq!(code(&blocked), "SECRET_UNAVAILABLE", "{blocked}");
     assert!(blocked.to_string().contains("local/notes/NOTES_MISSING@prod"), "{blocked}");

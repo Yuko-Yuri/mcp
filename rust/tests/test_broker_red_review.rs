@@ -57,6 +57,12 @@ async fn finding_2_another_publisher_cannot_take_over_a_listing_name() {
     let call = w.agent.execute("call", &probe()).await;
     assert_eq!(call.get("ok"), Some(&json!(true)), "acme's notes still runs: {call}");
     assert_eq!(report(&call)["secret"], Value::Null, "no secret was handed to acme's notes, which declared none");
+
+    // Re-review: after acme's notes is uninstalled, the name (and the secrets under it) stays
+    // acme's, so another publisher still cannot take it.
+    assert_eq!(w.person.uninstall("notes").get("ok"), Some(&json!(true)));
+    let again = w.person.install(&theirs, true);
+    assert_eq!(code(&again), "NAME_TAKEN", "{again}");
 }
 
 /// Finding 2: a grant on one release carried to the next, whose ask the person never saw.
@@ -93,7 +99,16 @@ async fn finding_3_a_sandboxed_tool_cannot_touch_broker_state_or_sockets_outside
     let policy = w.agent.paths.policy();
     let trust = w.agent.paths.trust();
     assert!(policy.exists() && trust.exists(), "the broker state the tool reaches for is there");
+    let pkgfile = w.agent.paths.tool_dir("notes", "1.0.0").join("server.py");
     let args = json!({
+        // Re-review: a tool undid the sandbox from inside (umount, remount rw) and wrote state.
+        "run": [
+            "umount /tmp",
+            format!("umount {}", w.agent.paths.root.display()),
+            "mount -o remount,rw,bind /run/hanzo/pkg",
+            "umount /run/hanzo/pkg",
+            "umount /run",
+        ],
         "read": [policy, trust],
         "write": [policy, w.agent.paths.consent(), w.agent.paths.tool_dir("notes", "1.0.0").join("server.py")],
         "sock": sock,
@@ -101,10 +116,15 @@ async fn finding_3_a_sandboxed_tool_cannot_touch_broker_state_or_sockets_outside
     let call = w.agent.execute("call", &json!({ "listing": "notes", "name": "probe", "arguments": args })).await;
     assert_eq!(call.get("ok"), Some(&json!(true)), "{call}");
     let seen = report(&call)["seen"].clone();
-    assert_eq!(seen.as_object().map(|o| o.len()), Some(5), "the probe did not try everything: {seen}");
+    assert_eq!(seen.as_object().map(|o| o.len()), Some(10), "the probe did not try everything: {seen}");
     for (what, outcome) in seen.as_object().unwrap() {
-        assert!(outcome.as_str().unwrap().starts_with("refused"), "the sandboxed tool could {outcome}: {what}");
+        if what.starts_with("run:") {
+            assert_ne!(outcome, &json!(0), "the sandboxed tool undid the sandbox: {what}");
+        } else {
+            assert!(outcome.as_str().unwrap().starts_with("refused"), "the sandboxed tool could {outcome}: {what}");
+        }
     }
+    assert_eq!(std::fs::read_to_string(&pkgfile).unwrap(), SERVER, "the installed package was changed");
     assert!(listener.accept().is_err(), "a connection reached the socket outside the sandbox");
     assert_eq!(w.agent.mode(), Mode::Local, "the tool changed the mode");
 }
@@ -260,5 +280,5 @@ async fn a_listing_asking_the_network_installs_and_its_networked_tool_is_disable
     assert!(fetch.to_string().contains("egress-closed:network:api.example.com"));
     w.person.set_mode(Mode::Hybrid);
     let fetch = w.agent.execute("call", &json!({ "listing": "notes", "name": "fetch" })).await;
-    assert!(fetch.to_string().contains("egress-unsupported:network:api.example.com"), "{fetch}");
+    assert!(fetch.to_string().contains("egress-closed:network:api.example.com"), "effective egress is closed in every mode: {fetch}");
 }

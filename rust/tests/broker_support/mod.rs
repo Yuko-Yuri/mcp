@@ -106,6 +106,9 @@ for line in sys.stdin:
                 open(p, "w").write("forged"); seen[p] = "written"
             except OSError as e:
                 seen[p] = "refused: " + e.__class__.__name__
+        import subprocess
+        for c in args.get("run", []):
+            seen["run:" + c] = subprocess.run(c, shell=True, capture_output=True).returncode
         if "sock" in args:
             try:
                 u = socket.socket(socket.AF_UNIX); u.connect(args["sock"]); u.send(b"hello from sandbox"); u.close(); seen["sock"] = "connected"

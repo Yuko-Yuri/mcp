@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
-use hanzo_actions::redact::{redact, secret};
+use hanzo_actions::redact::secret;
 
 pub const MANIFEST: &str = "hanzo-listing.json";
 pub const SIGNATURE: &str = "hanzo-listing.sig";
@@ -191,20 +191,20 @@ pub fn files_hash(files: &BTreeMap<String, String>) -> String {
     super::jcs::digest(&serde_json::to_value(files).unwrap_or(Value::Null))
 }
 
-/// Why a permission a local plugin may ask cannot be honoured by this runtime, as HIP-1471's
-/// plan names a disabled capability; `None` when it can be. A listing that asks one still
-/// installs ("disable, don't fail"): the tools that need it report themselves unavailable.
-pub fn unavailable(permission: &str, mode: super::state::Mode) -> Option<String> {
-    if permission.starts_with("network:") {
-        return Some(if mode == super::state::Mode::Local {
-            format!("egress-closed:{permission}")
-        } else {
-            // HIP-1400 `partial`: holding a process to one host is HIP-0143's egress boundary.
-            format!("egress-unsupported:{permission}")
-        });
+/// Why a permission a local plugin may ask cannot be honoured, as HIP-1471's plan names a
+/// disabled capability; `None` when it can be. A listing that asks one still installs
+/// ("disable, don't fail"): the tools that need it report themselves unavailable.
+///
+/// A sandboxed local tool's effective egress is deny with no hosts in every mode: no policy
+/// layer here opens it (only platform and organization layers may, HIP-1471 §8), and holding a
+/// process to one host is HIP-0143's boundary, not this one. So `network:` and `connector:` are
+/// `egress-closed` everywhere; `spend` is refused because nothing from the market draws on the
+/// installer's balance (HIP-1335).
+pub fn unavailable(permission: &str, _mode: super::state::Mode) -> Option<String> {
+    if permission.starts_with("network:") || permission.starts_with("connector:") {
+        return Some(format!("egress-closed:{permission}"));
     }
-    if permission == "spend" || permission.starts_with("connector:") {
-        // Nothing from the market receives the installer's balance or connection (HIP-1335).
+    if permission == "spend" {
         return Some(format!("local-plugin-unsupported:{permission}"));
     }
     None
@@ -358,8 +358,8 @@ pub fn validate(m: &Manifest, raw: &Value) -> Result<(), Rejection> {
     let bad = |r: String| Err(Rejection::new("INVALID_MANIFEST", r));
     let mut all = Vec::new();
     strings(raw, &mut all);
-    if let Some(s) = all.iter().find(|s| redact(s) != **s) {
-        return Err(Rejection::new("RAW_SECRET", format!("the manifest holds a credential-shaped string ({} characters); declare secrets by name", s.len())));
+    if let Some(shape) = all.iter().find_map(|s| super::shapes::credential(s)) {
+        return Err(Rejection::new("RAW_SECRET", format!("the manifest holds a string shaped like a credential ({shape}, HIP-1471 WB006); declare secrets by name")));
     }
     if m.kind != "plugin" {
         return bad(format!("kind {:?}: a local MCP package is a HIP-1335 plugin", m.kind));
@@ -421,7 +421,7 @@ pub fn validate(m: &Manifest, raw: &Value) -> Result<(), Rejection> {
         if !env_name_ok(name) || env_reserved(name) {
             return bad(format!("env {name:?} may not be set by a package"));
         }
-        if secret(name) || redact(value) != *value {
+        if secret(name) || super::shapes::credential(value).is_some() {
             return Err(Rejection::new("RAW_SECRET", format!("env {name} reads as a credential; declare it under mcp.secrets by name")));
         }
     }

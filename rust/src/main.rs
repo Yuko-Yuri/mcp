@@ -162,7 +162,7 @@ enum BrokerCmd {
     /// Refuse a request.
     Deny { request: String },
     /// Take back what an agent was granted: one permission (with --listing unless a
-    /// connector), or every grant the agent holds when --permission is left out.
+    /// connector), every grant on a listing (--listing alone), or everything (neither).
     Revoke {
         agent: String,
         #[clap(long)]

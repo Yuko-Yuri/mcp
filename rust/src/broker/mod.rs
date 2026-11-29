@@ -27,6 +27,7 @@ pub mod jcs;
 pub mod manifest;
 pub mod sandbox;
 pub mod secrets;
+pub mod shapes;
 pub mod state;
 
 use serde_json::{json, Value};
@@ -323,6 +324,15 @@ impl Broker {
         };
         let m = &verified.manifest;
         let registry: Registry = load(&self.paths.registry()).unwrap_or_default();
+        // A name stays its first publisher's after an uninstall too: its secrets live at
+        // `<org>/<name>/...` (HIP-0136), and another publisher must never inherit them.
+        if let Some(owner) = registry.owners.iter().find(|o| o.name == m.name) {
+            if owner.key_id != verified.key_id || owner.publisher != m.publisher {
+                let why = format!("{} belongs to publisher {} (key {}); {} (key {}) may not install under it", m.name, owner.publisher, owner.key_id, m.publisher, verified.key_id);
+                let receipt = self.record(&lock, "reject", &subject, &[], "denied", &format!("NAME_TAKEN: {why}"));
+                return with_receipt(err("install", "NAME_TAKEN", why), &receipt);
+            }
+        }
         if let Some(active) = registry.tools.iter().find(|i| i.name == m.name) {
             let refuse = if active.key_id != verified.key_id || active.publisher != m.publisher {
                 Some(("NAME_TAKEN", format!("{} is installed from publisher {} (key {}); {} (key {}) may not replace it", m.name, active.publisher, active.key_id, m.publisher, verified.key_id)))
@@ -417,6 +427,9 @@ impl Broker {
         registry.tools.retain(|i| i.name != inst.name);
         registry.tools.push(inst.clone());
         registry.tools.sort_by(|a, b| a.name.cmp(&b.name));
+        if !registry.owners.iter().any(|o| o.name == inst.name) {
+            registry.owners.push(state::Owner { name: inst.name.clone(), publisher: inst.publisher.clone(), key_id: inst.key_id.clone() });
+        }
         save(&self.paths.registry(), registry).map_err(io)?;
         Ok(inst)
     }
@@ -456,7 +469,7 @@ impl Broker {
                     return err("request", "INVALID_ARGS", format!("{name} does not ask {extra}; a grant is never wider than the listing's ask"));
                 }
                 if permissions.iter().any(|x| x == "sandbox") {
-                    secrets_shown = v.manifest.mcp.secrets.iter().map(|x| x.name.clone()).collect();
+                    secrets_shown = v.manifest.mcp.secrets.iter().map(|x| format!("{} (from {}, signed {})", x.name, v.manifest.publisher, v.key_id)).collect();
                 }
                 release = Some(inst.manifest.clone());
             }
@@ -632,12 +645,17 @@ impl Broker {
         let data = self.paths.tool_data(&inst.name);
         let manifest = m.clone();
         let tool_name = name.to_string();
-        let mut hide: Vec<std::path::PathBuf> = ["/tmp", "/var/tmp", "/dev/shm"].iter().map(std::path::PathBuf::from).collect();
+        let mut hide: Vec<std::path::PathBuf> =
+            ["/tmp", "/var/tmp", "/dev/shm", "/home", "/root", "/mnt", "/media", "/srv", "/opt"].iter().map(std::path::PathBuf::from).collect();
         hide.extend(dirs::home_dir());
         hide.push(self.paths.root.clone());
         // Checked again as late as it can be: what runs is what was verified and consented to.
         if let Err(r) = self.reverify(inst, &trust) {
             return deny(r.code, r.reason, &needed);
+        }
+        // Code runs only if the run can be recorded.
+        if let Err(e) = self.begin("call") {
+            return e;
         }
         let joined = tokio::task::spawn_blocking(move || {
             let launch = sandbox::Launch { package: &package, data: &data, manifest: &manifest, secrets: granted, limit, hide };
@@ -887,6 +905,10 @@ impl Broker {
                 Err(why) => return deny("EXPIRED", format!("{provider}'s credential expired and did not refresh: {why}")),
             };
         }
+        // An outside account is acted on only if the act can be recorded.
+        if let Err(e) = self.begin("use") {
+            return e;
+        }
         let body = json!({ "provider": provider, "action": op, "input": p.get("input").cloned().unwrap_or_else(|| json!({})) });
         let answer = self.cloud.call("post_provider_by_provider_run", body).await;
         // A call the cloud refused as expired is never repeated here: `run` may have acted before
@@ -1077,7 +1099,12 @@ impl Broker {
         };
         let mut dropped = Vec::new();
         consent.grants.retain(|g| {
-            let hit = g.agent == agent && (permission.is_none() || (Some(g.permission.as_str()) == permission && g.listing.as_deref() == listing));
+            let hit = g.agent == agent
+                && match (listing, permission) {
+                    (_, Some(p)) => g.permission == p && g.listing.as_deref() == listing,
+                    (Some(l), None) => g.listing.as_deref() == Some(l),
+                    (None, None) => true,
+                };
             if hit {
                 dropped.push(g.permission.clone());
             }

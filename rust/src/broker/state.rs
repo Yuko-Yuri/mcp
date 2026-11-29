@@ -74,6 +74,7 @@ pub struct Installed {
     /// `sha256:` of the canonical manifest: the declarations a person consented against.
     pub manifest: String,
     /// The publisher org and the key that signed it; a name stays with them.
+    #[serde(default)]
     pub publisher: String,
     pub key_id: String,
     pub installed_at: String,
@@ -83,6 +84,17 @@ pub struct Installed {
 pub struct Registry {
     #[serde(default)]
     pub tools: Vec<Installed>,
+    /// Who each listing name belongs to, kept after an uninstall.
+    #[serde(default)]
+    pub owners: Vec<Owner>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Owner {
+    pub name: String,
+    pub publisher: String,
+    pub key_id: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
